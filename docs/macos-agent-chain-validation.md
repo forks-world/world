@@ -93,3 +93,27 @@ Silo 可保留为受支持原生服务的轻量视图后端，但本机证据不
 - 更实际的候选是 Claude 使用 World 分支目录，受支持的开发服务由 World/Silo 启动，并显式配置服务地址；或选择覆盖整个工作负载的独立执行环境。只把个别 Bash 调用送入 World 不代表 Read/Edit、MCP 等入口都被绑定。
 
 以上只完成注入原因调查，未补全前述双 Workspace 网络验收。
+
+## 2026-12-13：启动前 Mach-O 诊断与 `CLAUDE_CODE_SHELL_PREFIX` → Silo 组合实测
+
+环境为 macOS 27.2.1（arm64）、Claude Code 2.1.292、OpenCode 1.18.35、Homebrew Node 26.13.1 与 Fish 4.9.3；未启用 `lo0` loopback alias，未修改用户设置，未调用模型推理。
+
+可重复探针：[native_agent_wrapper_probe.py](../experiments/macos/native_agent_wrapper_probe.py) 与 `world-runtime` 示例 `macos_preflight_check`：
+
+```sh
+cargo build --workspace --locked
+cargo build -p world-runtime --example macos_preflight_check --locked
+python3 experiments/macos/native_agent_wrapper_probe.py
+```
+
+实测结果：
+
+| 探测项 | 结果 | 能证明什么 |
+| --- | --- | --- |
+| Mach-O 启动前检查（`silo::check_executable_injectable`） | 拒绝 Claude Code 2.1.292（`Hardened Runtime` 缺少 `allow-dyld-environment-variables`）；放行 OpenCode 1.18.35、Node 26.13.1、Fish 4.9.3 | 不支持的 Hardened Runtime 二进制会在进程启动前被拦截，不再发生“未隔离执行完才报 ACK 缺失” |
+| 未注入 Claude → `CLAUDE_CODE_SHELL_PREFIX` wrapper → Silo → 非 SIP Node | `wrapper_called=true`，`ack=world-silo-v1`，`/tmp` 写入落入私有目录且宿主 `/tmp` 无文件，子进程调用 `/bin/sh` 返回 `EACCES`，非 SIP Node 子进程继承隔离，直连宿主 `127.0.0.1` 服务被阻断 | 即使 Claude 主进程无法被注入，命令 wrapper 仍可在非 SIP 工具边界重新建立 Silo 注入、`/tmp` 隔离与无宿主回退 |
+| 未注入 Claude → `CLAUDE_CODE_SHELL_PREFIX` wrapper → Silo → 非 SIP Fish | `wrapper_called=true`，`ack=world-silo-v1`，`/tmp` 重定向生效，调用 `/bin/sh` 退出 126 | 非 SIP 交互 shell 同样可以承载 Silo 重注入；若需 POSIX 语法，可安装非 SIP `bash`/`dash` 并通过 `--shell` 复测 |
+| OpenCode 1.18.35 直接 Silo 注入 | `exit=0`，`ack=world-silo-v1` | OpenCode 入口仍支持直接注入 |
+| 双 Workspace 同端口服务访问 | 本轮标记 `skipped_no_aliases` | 无管理员配置 `lo0` alias 时诚实跳过；配置好 alias 后传入 `--alias-a` / `--alias-b` 可直接执行真实双 World 同端口验收 |
+
+限制保持不变：Claude 主进程自身发起的网络连接（如非 wrapper 覆盖的内置工具、MCP/OAuth 回调等）仍不在 Silo 边界内；需要完整内核网络隔离和未修改工具链兼容时，仍优先使用 `--os linux` 轻量 VM 后端。
