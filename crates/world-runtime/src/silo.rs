@@ -2246,9 +2246,20 @@ fn temp_root_has_data(ip_fd: &OwnedFd) -> Result<bool> {
 }
 
 /// Open a child directory inside an already-owned temp root without following
-/// symlinks. Returns `Ok(None)` if the entry is not a directory (e.g. a
-/// symlink or file placed by a workload).
+/// symlinks. Returns `Ok(None)` if the entry is missing, not a directory (e.g.
+/// a symlink or file placed by a workload), or unreadable (`EACCES`, treated
+/// conservatively as containing runtime data).
 fn open_existing_dir_relaxed(parent: &OwnedFd, name: &CString) -> Result<Option<OwnedFd>> {
+    match open_dir_readonly(parent, name) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(err) if is_non_dir_or_missing(&err) || err.raw_os_error() == Some(libc::EACCES) => {
+            Ok(None)
+        }
+        Err(err) => Err(err).context("open temp root subdirectory"),
+    }
+}
+
+fn open_dir_readonly(parent: &OwnedFd, name: &CString) -> std::io::Result<OwnedFd> {
     // SAFETY: `parent` is a valid directory fd and `name` is NUL-terminated.
     let fd = unsafe {
         libc::openat(
@@ -2258,17 +2269,148 @@ fn open_existing_dir_relaxed(parent: &OwnedFd, name: &CString) -> Result<Option<
         )
     };
     if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if matches!(
-            err.raw_os_error(),
-            Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR)
-        ) {
-            return Ok(None);
-        }
-        return Err(err).context("open temp root subdirectory");
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: `fd` was returned by `openat`.
-    Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn is_non_dir_or_missing(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR)
+    )
+}
+
+/// Open a child directory inside an already-owned temp root for recursive
+/// cleanup without following symlinks. If the directory lacks owner-read
+/// permission (`EACCES`), safely repair `0o700` only on real directories owned
+/// by the calling user.
+fn open_dir_for_cleanup(parent: &OwnedFd, name: &CString) -> Result<Option<OwnedFd>> {
+    match open_dir_readonly(parent, name) {
+        Ok(fd) => return Ok(Some(fd)),
+        Err(err) if is_non_dir_or_missing(&err) => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::EACCES) => {}
+        Err(err) => return Err(err).context("open temp root subdirectory"),
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `parent` is a valid directory fd and `name` is NUL-terminated.
+        if unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(err).context("stat temp root subdirectory");
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Ok(None);
+        }
+        // SAFETY: getuid takes no arguments.
+        let uid = unsafe { libc::getuid() };
+        if st.st_uid != uid {
+            bail!("workspace temp subdirectory is not owned by this user");
+        }
+        let repaired = (st.st_mode & 0o7777) | 0o700;
+        // SAFETY: `parent` is a valid directory fd, `name` is NUL-terminated,
+        // and `AT_SYMLINK_NOFOLLOW` prevents modifying any symlink target.
+        if unsafe {
+            libc::fchmodat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                repaired,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(err).context("chmod temp root subdirectory");
+        }
+        let child = match open_dir_readonly(parent, name) {
+            Ok(fd) => fd,
+            Err(err) if is_non_dir_or_missing(&err) => return Ok(None),
+            Err(err) => return Err(err).context("open temp root subdirectory"),
+        };
+        let mut opened_st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `child` is a valid open directory fd.
+        if unsafe { libc::fstat(child.as_raw_fd(), &mut opened_st) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("stat temp root subdirectory");
+        }
+        if opened_st.st_uid != uid {
+            bail!("workspace temp subdirectory is not owned by this user");
+        }
+        Ok(Some(child))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `parent` is a valid directory fd and `name` is NUL-terminated.
+        let path_fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if path_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if is_non_dir_or_missing(&err) {
+                return Ok(None);
+            }
+            return Err(err).context("open temp root subdirectory");
+        }
+        // SAFETY: `path_fd` was returned by `openat`.
+        let path_fd = unsafe { OwnedFd::from_raw_fd(path_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `path_fd` is a valid O_PATH fd.
+        if unsafe { libc::fstat(path_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("stat temp root subdirectory");
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Ok(None);
+        }
+        // SAFETY: getuid takes no arguments.
+        if st.st_uid != unsafe { libc::getuid() } {
+            bail!("workspace temp subdirectory is not owned by this user");
+        }
+        let proc_fd_path = CString::new(format!("/proc/self/fd/{}", path_fd.as_raw_fd()))
+            .context("format proc fd path")?;
+        let repaired = (st.st_mode & 0o7777) | 0o700;
+        // SAFETY: `proc_fd_path` refers directly to the pinned `path_fd` inode.
+        if unsafe { libc::chmod(proc_fd_path.as_ptr(), repaired) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("chmod temp root subdirectory");
+        }
+        // SAFETY: `proc_fd_path` is NUL-terminated and pinned to the same directory inode.
+        let fd = unsafe {
+            libc::open(
+                proc_fd_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("open temp root subdirectory");
+        }
+        // SAFETY: `fd` was returned by `open`.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(std::io::Error::from_raw_os_error(libc::EACCES)).context("open temp root subdirectory")
+    }
 }
 
 /// Remove an owned temp root via directory descriptors without following
@@ -2341,7 +2483,7 @@ fn remove_children_at(dir_fd: &OwnedFd, skip_name: Option<&[u8]>, depth: usize) 
         if !matches!(err.raw_os_error(), Some(libc::EISDIR) | Some(libc::EPERM)) {
             return Err(err).context("unlink entry in workspace temp directory");
         }
-        let Some(child_fd) = open_existing_dir_relaxed(dir_fd, &name)? else {
+        let Some(child_fd) = open_dir_for_cleanup(dir_fd, &name)? else {
             return Err(err).context("unlink entry in workspace temp directory");
         };
         ensure_dir_writable(&child_fd)?;
@@ -3646,6 +3788,86 @@ mod native_lifecycle_tests {
         assert_eq!(shown.observation.status, "stopped");
         assert_eq!(shown.observation.alias_ready, Some(false));
         teardown(state.path(), &world).unwrap();
+    }
+
+    #[test]
+    fn delete_repairs_mode_0000_nested_dir_and_does_not_chmod_symlink_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+        let marker = work.path().join("keep.txt");
+        std::fs::write(&marker, b"project-data").unwrap();
+
+        let world = create_in(state.path(), "nested0000", work.path(), || {
+            Ok(home_path.clone())
+        })
+        .unwrap();
+        let root = world.temp_root.clone().unwrap();
+
+        let locked_sub = root.join("tmp/locked-sub");
+        std::fs::create_dir(&locked_sub).unwrap();
+        std::fs::write(locked_sub.join("nested.txt"), b"nested").unwrap();
+        std::fs::set_permissions(&locked_sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let outside = workdir();
+        let outside_locked = outside.path().join("locked-outside");
+        std::fs::create_dir(&outside_locked).unwrap();
+        let outside_file = outside_locked.join("must-survive.txt");
+        std::fs::write(&outside_file, b"outside").unwrap();
+        std::fs::set_permissions(&outside_locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(&outside_locked, root.join("tmp/escape-link")).unwrap();
+
+        delete(state.path(), "nested0000", true).unwrap();
+        assert!(get(state.path(), "nested0000").is_err());
+        assert!(!root.exists(), "owned temp root was not removed");
+        assert!(marker.exists(), "workdir must never be modified or deleted");
+
+        let outside_mode = std::fs::symlink_metadata(&outside_locked)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            outside_mode, 0o000,
+            "symlink target outside temp root must never be chmodded"
+        );
+        std::fs::set_permissions(&outside_locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            outside_file.exists(),
+            "symlink target outside temp root must never be deleted"
+        );
+    }
+
+    #[test]
+    fn delete_handles_mode_0000_tmp_root_subdir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+        let marker = work.path().join("keep.txt");
+        std::fs::write(&marker, b"project-data").unwrap();
+
+        let world = create_in(state.path(), "tmp0000", work.path(), || {
+            Ok(home_path.clone())
+        })
+        .unwrap();
+        let root = world.temp_root.clone().unwrap();
+
+        let tmp_dir = root.join("tmp");
+        std::fs::write(tmp_dir.join("inside.txt"), b"data").unwrap();
+        std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = delete(state.path(), "tmp0000", false).unwrap_err();
+        assert!(err.to_string().contains("--discard-runtime-data"), "{err}");
+        assert!(get(state.path(), "tmp0000").is_ok());
+
+        delete(state.path(), "tmp0000", true).unwrap();
+        assert!(get(state.path(), "tmp0000").is_err());
+        assert!(!root.exists(), "owned temp root was not removed");
+        assert!(marker.exists(), "workdir must never be modified or deleted");
     }
 }
 
