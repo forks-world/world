@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import shlex
 import shutil
 import signal
 import socket
@@ -319,6 +320,8 @@ def main() -> int:
         parser.error("requires macOS")
     if not args.claude or not args.node:
         parser.error("requires claude and non-SIP node on PATH (or --claude/--node)")
+    if args.shell is not None and (not args.shell or not Path(args.shell).is_file()):
+        parser.error(f"--shell must be an existing executable file: {args.shell!r}")
 
     dylib = (ROOT / "target/debug/libworld_silo_bind.dylib").resolve()
     preflight_bin = (ROOT / "target/debug/examples/macos_preflight_check").resolve()
@@ -346,6 +349,7 @@ def main() -> int:
     claude = str(Path(args.claude).resolve())
     node = str(Path(args.node).resolve())
     fish = str(Path(args.fish).resolve()) if args.fish and Path(args.fish).exists() else None
+    posix_shell = str(Path(args.shell).resolve()) if args.shell else None
     opencode = (
         str(Path(args.opencode).resolve())
         if args.opencode and Path(args.opencode).exists()
@@ -369,7 +373,7 @@ def main() -> int:
     # 1. Real Mach-O preflight checks
     evidence["preflight"] = run_preflight(
         preflight_bin,
-        [p for p in (claude, opencode, node, fish, args.shell) if p],
+        [p for p in (claude, opencode, node, fish, posix_shell) if p],
     )
     by_path = {row["path"]: row for row in evidence["preflight"]}
     claude_preflight_rejected = (
@@ -380,6 +384,17 @@ def main() -> int:
     node_preflight_allowed = node in by_path and by_path[node]["injectable"] is True
     opencode_preflight_allowed = (
         True if not opencode else (opencode in by_path and by_path[opencode]["injectable"] is True)
+    )
+    SIP_PREFIXES = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/System/")
+    shell_is_sip = bool(posix_shell and any(posix_shell.startswith(p) for p in SIP_PREFIXES))
+    shell_preflight_allowed = (
+        True
+        if not posix_shell
+        else (
+            not shell_is_sip
+            and posix_shell in by_path
+            and by_path[posix_shell]["injectable"] is True
+        )
     )
 
     # 2. Host-only TCP listener to verify Silo-injected hook cannot fall back to host localhost
@@ -420,6 +435,8 @@ def main() -> int:
             Path(res_node["private_tmp"]) / "tmp" / marker_name
         ).exists()
         res_node["host_tmp_marker_exists"] = host_tmp_marker.exists()
+        if host_tmp_marker.exists():
+            host_tmp_marker.unlink()
         evidence["claude_wrapper_node"] = res_node
 
         # 2b. Claude -> CLAUDE_CODE_SHELL_PREFIX -> wrapper -> Silo -> non-SIP Fish shell (if present)
@@ -432,7 +449,7 @@ def main() -> int:
             fish_cmd = (
                 f"printf FISH_SILO_OK > /tmp/{fish_marker}; "
                 f"/bin/sh -c 'echo ESCAPED' >/dev/null 2>&1; "
-                f"printf '%s' $status > {fish_sip_out}"
+                f"printf '%s' $status > {shlex.quote(str(fish_sip_out))}"
             )
             res_fish = run_claude_hook(
                 claude=claude,
@@ -452,15 +469,30 @@ def main() -> int:
                 else None
             )
             res_fish["host_tmp_marker_exists"] = host_fish_marker.exists()
+            if host_fish_marker.exists():
+                host_fish_marker.unlink()
             res_fish["sip_sh_status"] = (
                 fish_sip_out.read_text().strip() if fish_sip_out.exists() else None
             )
             evidence["claude_wrapper_fish"] = res_fish
 
         # 2c. Optional non-SIP POSIX shell if supplied via --shell
-        if args.shell and Path(args.shell).exists():
-            sh_path = str(Path(args.shell).resolve())
+        if posix_shell and shell_is_sip:
+            evidence["claude_wrapper_posix_shell"] = {
+                "runner": posix_shell,
+                "rejected": "sip_protected_shell",
+            }
+        elif posix_shell:
             sh_marker = f"world-wrapper-sh-{os.getpid()}.txt"
+            host_sh_marker = Path("/tmp") / sh_marker
+            if host_sh_marker.exists():
+                host_sh_marker.unlink()
+            sh_sip_out = root / "sh-sip.txt"
+            sh_cmd = (
+                f"printf POSIX_SILO_OK > /tmp/{sh_marker}; "
+                f"/bin/sh -c 'echo ESCAPED' >/dev/null 2>&1; "
+                f"printf '%s' \"$?\" > {shlex.quote(str(sh_sip_out))}"
+            )
             res_sh = run_claude_hook(
                 claude=claude,
                 root=root,
@@ -468,15 +500,21 @@ def main() -> int:
                 wrapper=wrapper_bin,
                 dylib=dylib,
                 silo_ip="127.77.254.203",
-                runner=sh_path,
+                runner=posix_shell,
                 runner_flag="-c",
-                hook_cmd=f"printf POSIX_SILO_OK > /tmp/{sh_marker}",
+                hook_cmd=sh_cmd,
                 extra_env={},
             )
             res_sh["private_tmp_marker"] = (
                 (Path(res_sh["private_tmp"]) / "tmp" / sh_marker).read_text()
                 if (Path(res_sh["private_tmp"]) / "tmp" / sh_marker).exists()
                 else None
+            )
+            res_sh["host_tmp_marker_exists"] = host_sh_marker.exists()
+            if host_sh_marker.exists():
+                host_sh_marker.unlink()
+            res_sh["sip_sh_status"] = (
+                sh_sip_out.read_text().strip() if sh_sip_out.exists() else None
             )
             evidence["claude_wrapper_posix_shell"] = res_sh
     finally:
@@ -611,6 +649,7 @@ def main() -> int:
         claude_preflight_rejected
         and node_preflight_allowed
         and opencode_preflight_allowed
+        and shell_preflight_allowed
         and nr["wrapper_called"]
         and not nr["timeout"]
         and nr["ack"] == "world-silo-v1"
@@ -630,6 +669,18 @@ def main() -> int:
             and fr["private_tmp_marker"] == "FISH_SILO_OK"
             and fr["host_tmp_marker_exists"] is False
             and fr["sip_sh_status"] not in (None, "0")
+        )
+    if posix_shell:
+        sr_sh = evidence["claude_wrapper_posix_shell"]
+        passed = passed and (
+            sr_sh is not None
+            and sr_sh.get("wrapper_called")
+            and not sr_sh.get("timeout")
+            and sr_sh.get("exit") == 0
+            and sr_sh.get("ack") == "world-silo-v1"
+            and sr_sh.get("private_tmp_marker") == "POSIX_SILO_OK"
+            and sr_sh.get("host_tmp_marker_exists") is False
+            and sr_sh.get("sip_sh_status") not in (None, "0")
         )
     if opencode:
         oc = evidence["opencode_direct_injection"]
