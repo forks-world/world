@@ -683,13 +683,25 @@ fn root_owner(state: &Path, id: &str) -> Result<Vec<u8>> {
 /// only one wins. `None` when another owner holds the root, including one
 /// created before markers existed.
 fn claim_root(home: &Path, ip: Ipv4Addr, owner: &[u8]) -> Result<Option<PathBuf>> {
+    if is_ip_retired_in_home(home, ip)? {
+        return Ok(None);
+    }
     let root = new_root(home, ip)?;
     let marker = root.join(ROOT_OWNER);
     if root.symlink_metadata().is_ok() && marker.symlink_metadata().is_err() {
         return Ok(None);
     }
     temp_root_in(home, ip)?;
-    Ok(mark_root(&root, owner)?.then_some(root))
+    if !mark_root(&root, owner)? {
+        return Ok(None);
+    }
+    if is_ip_retired_in_home(home, ip)? {
+        if let Some((tmp_root_fd, ip_fd, _)) = open_owned_temp_root(&root, ip, owner)? {
+            remove_owned_temp_root(tmp_root_fd, ip_fd, ip)?;
+        }
+        return Ok(None);
+    }
+    Ok(Some(root))
 }
 
 /// Create `root`'s owner marker exclusively, or check the existing one:
@@ -1924,8 +1936,9 @@ pub fn teardown(state: &Path, world: &World) -> Result<()> {
 
 /// Remove a stopped native workspace registration and its owned private temp
 /// directory. Never modifies or removes `world.workdir`. The workspace's
-/// address is recorded in `retired-ips.json` so future workspaces in this
-/// registry will not reuse it.
+/// address is recorded in `retired-ips.json` and under
+/// `<home>/.world/tmp/retired/<ip>` so future workspaces in this registry or
+/// other registries sharing `HOME` will not reuse it.
 pub fn delete(state: &Path, id: &str, discard_runtime_data: bool) -> Result<()> {
     supported()?;
     let _lock = lock(state)?;
@@ -1993,7 +2006,11 @@ pub fn delete(state: &Path, id: &str, discard_runtime_data: bool) -> Result<()> 
     }
 
     if let Some((tmp_root_fd, ip_fd, _)) = owned_root.take() {
+        retire_ip_under_tmp_root(&tmp_root_fd, world.ip)?;
         remove_owned_temp_root(tmp_root_fd, ip_fd, world.ip)?;
+    } else if let Some(ref root) = world.temp_root {
+        let home = temp_root_home(root, world.ip)?;
+        retire_ip_in_home(home, world.ip)?;
     }
 
     worlds.remove(id);
@@ -2044,15 +2061,7 @@ fn open_existing_dir(parent: &OwnedFd, name: &str, label: &str) -> Result<Option
     Ok(Some(child))
 }
 
-/// Open `root` (`<home>/.world/tmp/<ip>`) without creating directories or
-/// following symlinks, returning `Ok(Some((tmp_root_fd, ip_fd, root)))` only
-/// when `root` exists and its `ROOT_OWNER` marker matches `owner`. Returns
-/// `Ok(None)` if `root` is absent or belongs to another workspace.
-fn open_owned_temp_root(
-    root: &Path,
-    ip: Ipv4Addr,
-    owner: &[u8],
-) -> Result<Option<(OwnedFd, OwnedFd, PathBuf)>> {
+fn temp_root_home(root: &Path, ip: Ipv4Addr) -> Result<&Path> {
     check_root(root)?;
     let ip_name = ip.to_string();
     let shape_ok = root.is_absolute()
@@ -2079,7 +2088,10 @@ fn open_owned_temp_root(
         .nth(3)
         .context("workspace temp root is too shallow")?;
     reject_shared_temp(home, "workspace temp root")?;
+    Ok(home)
+}
 
+fn open_home_dir(home: &Path, context: &str) -> Result<Option<OwnedFd>> {
     let home_cstr = CString::new(home.as_os_str().as_bytes()).context("HOME contains NUL")?;
     // SAFETY: `home_cstr` is NUL-terminated.
     let home_fd = unsafe {
@@ -2093,11 +2105,16 @@ fn open_owned_temp_root(
         if err.raw_os_error() == Some(libc::ENOENT) {
             return Ok(None);
         }
-        return Err(err).context("open HOME for temp root cleanup");
+        return Err(err).with_context(|| context.to_owned());
     }
     // SAFETY: `home_fd` was returned by `open`.
-    let home_fd = unsafe { OwnedFd::from_raw_fd(home_fd) };
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(home_fd) }))
+}
 
+fn open_existing_tmp_root(home: &Path, context: &str) -> Result<Option<OwnedFd>> {
+    let Some(home_fd) = open_home_dir(home, context)? else {
+        return Ok(None);
+    };
     let Some(world_fd) = open_existing_dir(&home_fd, ".world", "temp root .world")? else {
         return Ok(None);
     };
@@ -2106,6 +2123,104 @@ fn open_owned_temp_root(
         return Ok(None);
     };
     require_private(&tmp_root_fd, "temp root .world/tmp")?;
+    Ok(Some(tmp_root_fd))
+}
+
+fn retire_ip_under_tmp_root(tmp_root_fd: &OwnedFd, ip: Ipv4Addr) -> Result<()> {
+    let retired_fd = step(
+        tmp_root_fd,
+        "retired",
+        0o700,
+        "temp root .world/tmp/retired",
+    )?;
+    require_private(&retired_fd, "temp root .world/tmp/retired")?;
+    let ip_cstr = CString::new(ip.to_string()).unwrap();
+    // SAFETY: `retired_fd` is a valid directory fd and `ip_cstr` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            retired_fd.as_raw_fd(),
+            ip_cstr.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("create retired IP marker");
+    }
+    // SAFETY: `fd` was returned by `openat`.
+    let file = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a valid open fd.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("stat retired IP marker");
+    }
+    // SAFETY: getuid takes no arguments.
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != unsafe { libc::getuid() } {
+        bail!("retired IP marker must be a regular file owned by this user");
+    }
+    // SAFETY: `file` is a valid open file fd.
+    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("sync retired IP marker");
+    }
+    // SAFETY: `retired_fd` is a valid open directory fd.
+    if unsafe { libc::fsync(retired_fd.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("sync retired IP directory");
+    }
+    Ok(())
+}
+
+fn retire_ip_in_home(home: &Path, ip: Ipv4Addr) -> Result<()> {
+    let Some(tmp_root_fd) = open_existing_tmp_root(home, "open HOME for retired IP marker")? else {
+        return Ok(());
+    };
+    retire_ip_under_tmp_root(&tmp_root_fd, ip)
+}
+
+fn is_ip_retired_in_home(home: &Path, ip: Ipv4Addr) -> Result<bool> {
+    let Some(tmp_root_fd) = open_existing_tmp_root(home, "open HOME for retired IP check")? else {
+        return Ok(false);
+    };
+    let Some(retired_fd) =
+        open_existing_dir(&tmp_root_fd, "retired", "temp root .world/tmp/retired")?
+    else {
+        return Ok(false);
+    };
+    require_private(&retired_fd, "temp root .world/tmp/retired")?;
+    let ip_cstr = CString::new(ip.to_string()).unwrap();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `retired_fd` is a valid directory fd and `ip_cstr` is NUL-terminated.
+    if unsafe {
+        libc::fstatat(
+            retired_fd.as_raw_fd(),
+            ip_cstr.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOENT) {
+        return Ok(false);
+    }
+    Err(err).context("stat retired IP marker")
+}
+
+/// Open `root` (`<home>/.world/tmp/<ip>`) without creating directories or
+/// following symlinks, returning `Ok(Some((tmp_root_fd, ip_fd, root)))` only
+/// when `root` exists and its `ROOT_OWNER` marker matches `owner`. Returns
+/// `Ok(None)` if `root` is absent or belongs to another workspace.
+fn open_owned_temp_root(
+    root: &Path,
+    ip: Ipv4Addr,
+    owner: &[u8],
+) -> Result<Option<(OwnedFd, OwnedFd, PathBuf)>> {
+    let home = temp_root_home(root, ip)?;
+    let Some(tmp_root_fd) = open_existing_tmp_root(home, "open HOME for temp root cleanup")? else {
+        return Ok(None);
+    };
+    let ip_name = ip.to_string();
     let Some(ip_fd) = open_existing_dir(&tmp_root_fd, &ip_name, "workspace temp root")? else {
         return Ok(None);
     };
@@ -3770,6 +3885,34 @@ mod native_lifecycle_tests {
         assert!(
             foreign_file.exists(),
             "delete must not touch a temp root owned by another registry"
+        );
+    }
+
+    #[test]
+    fn delete_retires_ip_across_registries_sharing_home() {
+        let state1 = tempfile::tempdir().unwrap();
+        let state2 = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        let a = create_in(state1.path(), "A", work.path(), || Ok(home_path.clone())).unwrap();
+        let root1 = a.temp_root.clone().unwrap();
+        assert!(root1.exists());
+
+        delete(state1.path(), "A", false).unwrap();
+        assert!(!root1.exists(), "owned temp root was not removed");
+        assert!(
+            home_path
+                .join(".world/tmp/retired")
+                .join(a.ip.to_string())
+                .exists(),
+            "deleted IP must be recorded in shared HOME retired directory"
+        );
+
+        let b = create_in(state2.path(), "B", work.path(), || Ok(home_path.clone())).unwrap();
+        assert_ne!(
+            b.ip, a.ip,
+            "second registry sharing HOME must not reuse retired IP"
         );
     }
 

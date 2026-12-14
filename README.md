@@ -101,7 +101,7 @@ VM 默认内存限额为 512 MiB，小型测试可指定 256 MiB；运行时与 
 ./target/debug/world workspace delete linux-dev --discard-runtime-data
 ```
 
-`list` 保留所有本地注册记录；原生 Workspace 在 macOS 上报告 `alias_ready` 与 `ready`/`stopped`（反映 loopback alias 是否配置，不推断用户进程存活），在 Linux 上报告 namespace holder 存活状态；VM 返回 `created`、`ready`、`stopped`、`missing`、`unknown` 等状态及观测时间。provider 不可用时 VM 返回 `unknown` 与错误，不能当作实例不存在。`delete` 同时支持已停机的原生 Workspace 与 Linux VM：原生 Workspace 删除前要求先 `teardown`（移除 alias 或停止 holder），清理私有临时目录（非空时需 `--discard-runtime-data`）并将原 IP 记入 `retired-ips.json` 避免复用，绝不修改或删除 `--workdir`；Linux VM 删除活跃执行会拒绝停机/删除，不会调用 forkfs 分支删除或停止全局 container 服务，已有实例还必须确认 `--discard-runtime-data`，并且不允许带 provider 挂载的实例直接删除。
+`list` 保留所有本地注册记录；原生 Workspace 在 macOS 上报告 `alias_ready` 与 `ready`/`stopped`（反映 loopback alias 是否配置，不推断用户进程存活），在 Linux 上报告 namespace holder 存活状态；VM 返回 `created`、`ready`、`stopped`、`missing`、`unknown` 等状态及观测时间。provider 不可用时 VM 返回 `unknown` 与错误，不能当作实例不存在。`delete` 同时支持已停机的原生 Workspace 与 Linux VM：原生 Workspace 删除前要求先 `teardown`（移除 alias 或停止 holder），清理私有临时目录（非空时需 `--discard-runtime-data`）并将原 IP 记入 `retired-ips.json` 与共享的 `~/.world/tmp/retired/` 避免同一注册表或共享 `HOME` 的其他注册表复用，绝不修改或删除 `--workdir`；Linux VM 删除活跃执行会拒绝停机/删除，不会调用 forkfs 分支删除或停止全局 container 服务，已有实例还必须确认 `--discard-runtime-data`，并且不允许带 provider 挂载的实例直接删除。
 
 生命周期阶段与启动 generation 落盘，删除中断可重复 `delete` 收尾。若已运行过的 VM 意外丢失，setup 会拒绝创建一个空环境来替代；检查数据恢复后，只有显式 `workspace setup <name> --recreate-missing` 才会重建空运行时。该选项不恢复旧文件。旧版本缺少生命周期记录的 VM 需 setup 重新验证；旧记录且实例缺失时同样要求显式重建。forkfs 挂载后 VM 仅承载运行时的工作另见 [Issue #28](https://github.com/forks-world/world/issues/28)。
 

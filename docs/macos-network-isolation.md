@@ -79,7 +79,7 @@ mkdir -p ~/world-a ~/world-b
 
 旧版本按 `/tmp/world-a` 创建的 Workspace 无法再执行；运行 `world workspace create <ID> --workdir </tmp 之外的目录>` 可改指新目录，内部地址和私有临时目录保持不变（旧目录中的文件不会被移动）。
 
-`world workspace show A` 和 `world workspace list` 查看配置与本地状态：macOS 原生 Workspace 返回 `backend: "native"`、`alias_ready` 与 `status`（`ready` 或 `stopped`，仅反映 loopback alias 是否存在，不推断用户进程存活）。Workspace 本地 ID 是开发用稳定标识，尚未对接 forkfs 全局 Workspace Resource ID 或组织授权。`create` 成功只表示元信息登记，不表示已配置地址或通过隔离验收。重启后需要重新 `setup`。停止关联任务后，运行 `world workspace teardown A` 可通过 `sudo /sbin/ifconfig lo0 -alias <IP>` 移除别名（别名已不存在时幂等成功且无需 `sudo`）。运行 `world workspace delete A`（私有临时目录非空时需追加 `--discard-runtime-data`）会拒绝删除仍有活跃别名的 Workspace，安全清理归属匹配的私有临时目录、将已用地址记入 `retired-ips.json` 防止复用并移除注册记录，绝不修改或删除用户的 `--workdir`。
+`world workspace show A` 和 `world workspace list` 查看配置与本地状态：macOS 原生 Workspace 返回 `backend: "native"`、`alias_ready` 与 `status`（`ready` 或 `stopped`，仅反映 loopback alias 是否存在，不推断用户进程存活）。Workspace 本地 ID 是开发用稳定标识，尚未对接 forkfs 全局 Workspace Resource ID 或组织授权。`create` 成功只表示元信息登记，不表示已配置地址或通过隔离验收。重启后需要重新 `setup`。停止关联任务后，运行 `world workspace teardown A` 可通过 `sudo /sbin/ifconfig lo0 -alias <IP>` 移除别名（别名已不存在时幂等成功且无需 `sudo`）。运行 `world workspace delete A`（私有临时目录非空时需追加 `--discard-runtime-data`）会拒绝删除仍有活跃别名的 Workspace，安全清理归属匹配的私有临时目录、将已用地址记入 `retired-ips.json` 与共享的 `~/.world/tmp/retired/` 防止同一注册表或共享 `HOME` 的其他注册表复用并移除注册记录，绝不修改或删除用户的 `--workdir`。
 
 ## 内部实现：silo 补丁与兼容边界
 
