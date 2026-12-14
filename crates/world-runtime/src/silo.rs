@@ -4,6 +4,7 @@
 //! Neither is a forkfs lifecycle implementation.
 use crate::run;
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -836,6 +837,45 @@ pub(crate) fn lock(state: &Path) -> Result<File> {
         .open(state.join("registry.lock"))?;
     lock.lock_exclusive()?;
     Ok(lock)
+}
+
+/// Open (creating if absent) the per-workspace lifecycle lock file. Never
+/// unlink this file so concurrent callers always serialize on the same inode.
+///
+/// Lock ordering invariant: ALWAYS acquire `lifecycle_lock` BEFORE
+/// `lock(state)` (`registry.lock`), never the reverse.
+fn open_lifecycle_lock(state: &Path, id: &str) -> Result<File> {
+    let dir = state.join("native-locks");
+    std::fs::create_dir_all(&dir)?;
+    let encoded = URL_SAFE_NO_PAD.encode(id.as_bytes());
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(format!("{encoded}.lock")))
+        .with_context(|| format!("open lifecycle lock for workspace {id}"))
+}
+
+fn lifecycle_lock(state: &Path, id: &str) -> Result<File> {
+    let file = open_lifecycle_lock(state, id)?;
+    file.lock_exclusive()
+        .with_context(|| format!("lock lifecycle for workspace {id}"))?;
+    Ok(file)
+}
+
+fn try_lifecycle_lock(state: &Path, id: &str) -> Result<File> {
+    let file = open_lifecycle_lock(state, id)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(file),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            bail!("workspace {id} is busy with another setup, teardown, or delete operation");
+        }
+        Err(err) => Err(err).with_context(|| format!("lock lifecycle for workspace {id}")),
+    }
 }
 
 /// Commit `value` to `state/name` atomically: write to a temp file in the
@@ -1792,6 +1832,7 @@ fn holder(state: &Path, id: &str) -> Result<crate::linux::Holder> {
 /// holding the workspace network namespace; no privilege is required.
 pub fn setup(state: &Path, world: &World) -> Result<()> {
     supported()?;
+    let _lifecycle = lifecycle_lock(state, &world.id)?;
     let (world, root) = owned_temp_root(state, world)?;
     let world = &world;
     #[cfg(target_os = "linux")]
@@ -1894,6 +1935,7 @@ pub fn setup(state: &Path, world: &World) -> Result<()> {
 /// keep its namespace, but later executions can no longer join it.
 pub fn teardown(state: &Path, world: &World) -> Result<()> {
     supported()?;
+    let _lifecycle = lifecycle_lock(state, &world.id)?;
     #[cfg(target_os = "linux")]
     {
         let _lock = lock(state)?;
@@ -1912,18 +1954,30 @@ pub fn teardown(state: &Path, world: &World) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = state;
-        if !alias_ready(world.ip) {
+        let ip = {
+            let _lock = lock(state)?;
+            let worlds = registry(state)?;
+            let stored = worlds
+                .get(&world.id)
+                .context("unknown workspace; run world workspace create first")?;
+            valid(stored, &world.id)?;
+            ensure!(
+                stored.ip == world.ip,
+                "workspace {} address changed from {} to {}",
+                world.id,
+                world.ip,
+                stored.ip
+            );
+            stored.ip
+        };
+        if !alias_ready(ip) {
             return Ok(());
         }
         let status = std::process::Command::new("/usr/bin/sudo")
-            .args(["/sbin/ifconfig", "lo0", "-alias", &world.ip.to_string()])
+            .args(["/sbin/ifconfig", "lo0", "-alias", &ip.to_string()])
             .status()?;
-        if !status.success() || alias_ready(world.ip) {
-            bail!(
-                "loopback teardown failed; alias {} is still configured",
-                world.ip
-            );
+        if !status.success() || alias_ready(ip) {
+            bail!("loopback teardown failed; alias {} is still configured", ip);
         }
         Ok(())
     }
@@ -1941,6 +1995,11 @@ pub fn teardown(state: &Path, world: &World) -> Result<()> {
 /// other registries sharing `HOME` will not reuse it.
 pub fn delete(state: &Path, id: &str, discard_runtime_data: bool) -> Result<()> {
     supported()?;
+    let _lifecycle = try_lifecycle_lock(state, id)?;
+    delete_locked(state, id, discard_runtime_data)
+}
+
+fn delete_locked(state: &Path, id: &str, discard_runtime_data: bool) -> Result<()> {
     let _lock = lock(state)?;
     let mut worlds = registry(state)?;
     let world = worlds
@@ -4011,6 +4070,54 @@ mod native_lifecycle_tests {
         assert!(get(state.path(), "tmp0000").is_err());
         assert!(!root.exists(), "owned temp root was not removed");
         assert!(marker.exists(), "workdir must never be modified or deleted");
+    }
+
+    #[test]
+    fn delete_is_refused_while_lifecycle_lock_is_held() {
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        let world = create_in(state.path(), "busy", work.path(), || Ok(home_path.clone())).unwrap();
+        let root = world.temp_root.clone().unwrap();
+
+        let held = lifecycle_lock(state.path(), "busy").unwrap();
+        let err = delete(state.path(), "busy", true).unwrap_err();
+        assert!(err.to_string().contains("busy"), "{err}");
+        assert!(get(state.path(), "busy").is_ok());
+        assert!(root.exists());
+
+        drop(held);
+        delete(state.path(), "busy", true).unwrap();
+        assert!(get(state.path(), "busy").is_err());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn setup_serialized_behind_delete_sees_removed_workspace() {
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        let world = create_in(state.path(), "race", work.path(), || Ok(home_path.clone())).unwrap();
+        let held = lifecycle_lock(state.path(), "race").unwrap();
+
+        let state_path = state.path().to_path_buf();
+        let world_for_thread = world.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            setup(&state_path, &world_for_thread)
+        });
+
+        started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        delete_locked(state.path(), "race", true).unwrap();
+        drop(held);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("unknown workspace"), "{err}");
     }
 }
 
