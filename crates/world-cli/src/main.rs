@@ -141,10 +141,10 @@ enum Network {
 enum Workspace {
     /// List local workspace registrations, including unavailable VM runtimes.
     List,
-    /// Remove a stopped VM workspace. Does not delete a forkfs branch.
+    /// Remove a stopped workspace registration. Does not delete workdir or forkfs branches.
     Delete {
         workspace: String,
-        /// Permanently delete data in the VM writable layer.
+        /// Permanently delete VM writable-layer data or non-empty native private temp files.
         #[arg(long)]
         discard_runtime_data: bool,
     },
@@ -237,6 +237,7 @@ enum Workspace {
         #[arg(long, value_parser = parse_vm_budget)]
         vm_memory_budget: Option<u32>,
     },
+    /// macOS: remove the workspace loopback alias (requires sudo when present).
     /// Linux: stop the workspace namespace holder started by setup.
     Teardown {
         workspace: String,
@@ -370,9 +371,11 @@ async fn execute(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                     workspace,
                     discard_runtime_data,
                 } => {
-                    let vm = apple_vm::get(&state, &workspace)?
-                        .context("delete currently supports Linux VM workspaces only; native workspaces are unchanged")?;
-                    apple_vm::delete(&state, &vm, discard_runtime_data).await?;
+                    if let Some(vm) = apple_vm::get(&state, &workspace)? {
+                        apple_vm::delete(&state, &vm, discard_runtime_data).await?;
+                    } else {
+                        silo::delete(&state, &workspace, discard_runtime_data)?;
+                    }
                     Ok(0)
                 }
                 Workspace::Create {
@@ -532,7 +535,7 @@ async fn execute(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                     } else {
                         println!(
                             "{}",
-                            serde_json::to_string_pretty(&silo::get(&state, &workspace)?)?
+                            serde_json::to_string_pretty(&silo::show(&state, &workspace)?)?
                         );
                     }
                     Ok(0)

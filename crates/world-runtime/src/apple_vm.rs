@@ -186,10 +186,27 @@ pub async fn list(state: &Path) -> Result<Vec<serde_json::Value>> {
     for (id, record) in records(state)? {
         match record {
             Record::Vm(vm) => result.push(show(state, &vm).await?),
-            Record::Native(world) => result.push(serde_json::json!({
-                "id":id, "configuration":world, "backend":"native",
-                "status":"unobserved", "note":"native runtime state is not probed by list"
-            })),
+            Record::Native(world) => {
+                let obs = crate::silo::observe(state, &world);
+                let mut entry = serde_json::json!({
+                    "id": id,
+                    "configuration": world,
+                    "backend": "native",
+                    "execution_os": std::env::consts::OS,
+                    "status": obs.status,
+                    "note": obs.note,
+                });
+                if let Some(ready) = obs.alias_ready {
+                    entry["alias_ready"] = serde_json::json!(ready);
+                }
+                if let Some(running) = obs.holder_running {
+                    entry["holder_running"] = serde_json::json!(running);
+                }
+                if let Some(err) = obs.observation_error {
+                    entry["observation_error"] = serde_json::json!(err);
+                }
+                result.push(entry);
+            }
         }
     }
     Ok(result)

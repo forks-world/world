@@ -79,7 +79,7 @@ mkdir -p ~/world-a ~/world-b
 
 旧版本按 `/tmp/world-a` 创建的 Workspace 无法再执行；运行 `world workspace create <ID> --workdir </tmp 之外的目录>` 可改指新目录，内部地址和私有临时目录保持不变（旧目录中的文件不会被移动）。
 
-`world workspace show A` 查看配置。Workspace 本地 ID 是开发用稳定标识，尚未对接 forkfs 全局 Workspace Resource ID 或组织授权。`create` 成功只表示元信息登记，不表示已配置地址或通过隔离验收。重启后需要重新 `setup`。停止所有关联任务后可以按 show 返回的地址手工执行 `sudo ifconfig lo0 -alias IP` 清理别名；这不会删除工作目录或注册表。
+`world workspace show A` 和 `world workspace list` 查看配置与本地状态：macOS 原生 Workspace 返回 `backend: "native"`、`alias_ready` 与 `status`（`ready` 或 `stopped`，仅反映 loopback alias 是否存在，不推断用户进程存活）。Workspace 本地 ID 是开发用稳定标识，尚未对接 forkfs 全局 Workspace Resource ID 或组织授权。`create` 成功只表示元信息登记，不表示已配置地址或通过隔离验收。重启后需要重新 `setup`。停止关联任务后，运行 `world workspace teardown A` 可通过 `sudo /sbin/ifconfig lo0 -alias <IP>` 移除别名（别名已不存在时幂等成功且无需 `sudo`）。运行 `world workspace delete A`（私有临时目录非空时需追加 `--discard-runtime-data`）会拒绝删除仍有活跃别名的 Workspace，安全清理归属匹配的私有临时目录、将已用地址记入 `retired-ips.json` 与共享的 `~/.world/tmp/retired/` 防止同一注册表或共享 `HOME` 的其他注册表复用并移除注册记录，绝不修改或删除用户的 `--workdir`。
 
 ## 内部实现：silo 补丁与兼容边界
 
@@ -87,7 +87,7 @@ mkdir -p ~/world-a ~/world-b
 
 - localhost 始终重写，不保留上游“没有监听者就访问宿主”的回退，也不依赖存在竞争窗口的监听探测。
 - 拦截到的其他 Workspace loopback 地址访问被拒绝；IPv4-mapped localhost 也必须映射到当前 Workspace。
-- SIP 系统程序及带 setuid/setgid 位的程序直接拒绝；脚本需显式指定非 SIP 解释器。受拦截的子进程启动检查注入环境，不允许静默丢失；shebang 替代仅匹配同名解释器。`env -S` 支持普通空白分隔参数，含引号、转义或展开的形式明确拒绝，需显式调用解释器。带 chdir/fchdir spawn file actions 的相对目标或相对替代解释器也拒绝，以免目录切换改变实际执行目标。已有程序无需修改源码，但并不承诺所有 macOS 可执行文件都兼容。
+- SIP 系统程序及带 setuid/setgid 位的程序直接拒绝；脚本需显式指定非 SIP 解释器。启动前还会检查 Mach-O 头部与 `LC_CODE_SIGNATURE`：直接拒绝带 `__RESTRICT,__restrict` 节、`CS_RESTRICT` 标志，或开启 Hardened Runtime（`CS_RUNTIME`）却未声明 `com.apple.security.cs.allow-dyld-environment-variables = true` 的二进制（例如本机 Claude Code），防止程序在未注入隔离的情况下启动执行。受拦截的子进程启动检查注入环境，不允许静默丢失；shebang 替代仅匹配同名解释器。`env -S` 支持普通空白分隔参数，含引号、转义或展开的形式明确拒绝，需显式调用解释器。带 chdir/fchdir spawn file actions 的相对目标或相对替代解释器也拒绝，以免目录切换改变实际执行目标。已有程序无需修改源码，但并不承诺所有 macOS 可执行文件都兼容。
 - 共享临时目录按 Workspace 重定向（见[临时目录](#临时目录)）；启用时缺少或无效的 `WORLD_TMP` 终止任务，子进程必须继承逐字节相同的值。
 - 动态库加载后写入本次执行确认文件；未确认会终止任务并报错。确认检查不能替代代码签名策略或证明每个 socket 调用都经过了拦截。
 - 状态管理、代理和一般 CLI 使用安全 Rust；系统调用边界与继承描述符处理集中在运行时/动态库中。不得将语言的内存安全等同于无逻辑竞争。

@@ -998,6 +998,69 @@ termios.tcsetattr(fd, termios.TCSANOW, attrs)
         result = run(WORLD, "workspace", "--state-dir", state, "create", "X", "--workdir", other, env=env)
         self.assertEqual(result.returncode, 125)
 
+    @unittest.skipUnless(sys.platform == "darwin", "native macOS lifecycle")
+    def test_native_workspace_list_show_teardown_and_delete(self):
+        home = pathlib.Path(os.path.realpath(pathlib.Path(self.short.name) / "life-home"))
+        home.mkdir()
+        work = self.dir / "work-life"
+        work.mkdir()
+        marker = work / "project.txt"
+        marker.write_text("keep")
+        state = self.dir / "state-life"
+        env = dict(os.environ, HOME=str(home))
+
+        created = json.loads(
+            run(WORLD, "workspace", "--state-dir", state, "create", "N1", "--workdir", work, env=env).stdout
+        )
+        shown = json.loads(
+            run(WORLD, "workspace", "--state-dir", state, "show", "N1", env=env).stdout
+        )
+        self.assertEqual(shown["id"], "N1")
+        self.assertEqual(shown["ip"], created["ip"])
+        self.assertEqual(shown["backend"], "native")
+        self.assertEqual(shown["execution_os"], "macos")
+        self.assertEqual(shown["status"], "stopped")
+        self.assertIs(shown["alias_ready"], False)
+
+        listed = json.loads(
+            run(WORLD, "workspace", "--state-dir", state, "list", env=env).stdout
+        )
+        self.assertEqual(len(listed), 1)
+        self.assertEqual(listed[0]["id"], "N1")
+        self.assertEqual(listed[0]["backend"], "native")
+        self.assertEqual(listed[0]["status"], "stopped")
+        self.assertIs(listed[0]["alias_ready"], False)
+
+        # Teardown without an active alias succeeds idempotently (no sudo).
+        teardown = run(WORLD, "workspace", "--state-dir", state, "teardown", "N1", env=env)
+        self.assertEqual(teardown.returncode, 0, teardown.stderr)
+
+        # Populated private /tmp requires --discard-runtime-data.
+        temp_root = pathlib.Path(created["temp_root"])
+        (temp_root / "tmp/data.txt").write_text("temp")
+        refused = run(WORLD, "workspace", "--state-dir", state, "delete", "N1", env=env)
+        self.assertEqual(refused.returncode, 125)
+        self.assertIn("--discard-runtime-data", refused.stderr)
+
+        deleted = run(
+            WORLD, "workspace", "--state-dir", state, "delete", "N1", "--discard-runtime-data", env=env
+        )
+        self.assertEqual(deleted.returncode, 0, deleted.stderr)
+        self.assertFalse(temp_root.exists())
+        self.assertEqual(marker.read_text(), "keep")
+
+        # Recreating gets a fresh IP instead of reusing the retired one.
+        recreated = json.loads(
+            run(WORLD, "workspace", "--state-dir", state, "create", "N1", "--workdir", work, env=env).stdout
+        )
+        self.assertNotEqual(recreated["ip"], created["ip"])
+        empty_del = run(WORLD, "workspace", "--state-dir", state, "delete", "N1", env=env)
+        self.assertEqual(empty_del.returncode, 0, empty_del.stderr)
+        self.assertEqual(
+            json.loads(run(WORLD, "workspace", "--state-dir", state, "list", env=env).stdout),
+            [],
+        )
+
     @unittest.skipUnless(SANDBOX, "requires macOS Seatbelt or Linux namespaces")
     def test_slow_output_consumer_does_not_lose_tail(self):
         for destination in ["stdout", "stderr"]:
@@ -1267,6 +1330,38 @@ class Silo(unittest.TestCase):
         result = run(*command)
         self.assertEqual(result.returncode, 125)
         self.assertNotIn("never", result.stdout)
+
+    def test_hardened_runtime_without_dyld_entitlement_refused_before_spawn(self):
+        # Compile a tiny binary that would write a marker if it ever ran, then
+        # sign it with Hardened Runtime and no allow-dyld-environment-variables.
+        src = self.root / "hr.c"
+        exe = self.root / "hr-bin"
+        marker = self.root / "A/hr-ran"
+        src.write_text(
+            '#include <stdio.h>\n'
+            'int main(int argc, char **argv) {\n'
+            '  if (argc > 1) { FILE *f = fopen(argv[1], "w"); if (f) { fputs("RAN", f); fclose(f); } }\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        subprocess.run(["/usr/bin/clang", str(src), "-o", str(exe)], check=True)
+        subprocess.run(
+            ["/usr/bin/codesign", "--force", "--options", "runtime", "-s", "-", str(exe)],
+            check=True,
+            capture_output=True,
+        )
+        result = run(WORLD, "exec", "--state-dir", self.state, "A", "--", exe, marker)
+        self.assertEqual(result.returncode, 125)
+        self.assertIn("Hardened Runtime", result.stderr)
+        self.assertFalse(marker.exists(), "Hardened Runtime binary ran unisolated before rejection")
+
+    def test_show_ready_and_delete_refused_while_alias_active(self):
+        shown = json.loads(run(WORLD, "workspace", "--state-dir", self.state, "show", "A").stdout)
+        self.assertEqual(shown["status"], "ready")
+        self.assertIs(shown["alias_ready"], True)
+        refused = run(WORLD, "workspace", "--state-dir", self.state, "delete", "A", "--discard-runtime-data")
+        self.assertEqual(refused.returncode, 125)
+        self.assertIn("teardown", refused.stderr)
 
 
 @unittest.skipUnless(LINUX, "Linux World namespaces")

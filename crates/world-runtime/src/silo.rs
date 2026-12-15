@@ -4,10 +4,11 @@
 //! Neither is a forkfs lifecycle implementation.
 use crate::run;
 use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{CString, OsString},
     fs::{File, OpenOptions},
     io::Write,
@@ -35,6 +36,28 @@ pub struct World {
     /// `get` fills it in on first access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temp_root: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeObservation {
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias_ready: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_running: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_error: Option<String>,
+    pub note: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeShow {
+    #[serde(flatten)]
+    pub world: World,
+    pub backend: &'static str,
+    pub execution_os: &'static str,
+    #[serde(flatten)]
+    pub observation: NativeObservation,
 }
 
 /// Directory holding the workspace registry when `--state-dir` is not given
@@ -593,7 +616,13 @@ fn create_in(
         // Never recompute a stored root from the current process's HOME:
         // only a legacy entry (predating this field) still has none.
         if world.temp_root.is_none() {
-            fill_temp_root(&mut world, &worlds, &home()?, &root_owner(state, id)?)?;
+            fill_temp_root(
+                state,
+                &mut world,
+                &worlds,
+                &home()?,
+                &root_owner(state, id)?,
+            )?;
             dirty = true;
         }
         if dirty {
@@ -602,7 +631,7 @@ fn create_in(
         }
         return Ok(world);
     }
-    let (ip, temp_root) = allocate(&worlds, &home()?, &root_owner(state, id)?)?;
+    let (ip, temp_root) = allocate(state, &worlds, &home()?, &root_owner(state, id)?)?;
     let world = World {
         id: id.into(),
         ip,
@@ -655,13 +684,25 @@ fn root_owner(state: &Path, id: &str) -> Result<Vec<u8>> {
 /// only one wins. `None` when another owner holds the root, including one
 /// created before markers existed.
 fn claim_root(home: &Path, ip: Ipv4Addr, owner: &[u8]) -> Result<Option<PathBuf>> {
+    if is_ip_retired_in_home(home, ip)? {
+        return Ok(None);
+    }
     let root = new_root(home, ip)?;
     let marker = root.join(ROOT_OWNER);
     if root.symlink_metadata().is_ok() && marker.symlink_metadata().is_err() {
         return Ok(None);
     }
     temp_root_in(home, ip)?;
-    Ok(mark_root(&root, owner)?.then_some(root))
+    if !mark_root(&root, owner)? {
+        return Ok(None);
+    }
+    if is_ip_retired_in_home(home, ip)? {
+        if let Some((tmp_root_fd, ip_fd, _)) = open_owned_temp_root(&root, ip, owner)? {
+            remove_owned_temp_root(tmp_root_fd, ip_fd, ip)?;
+        }
+        return Ok(None);
+    }
+    Ok(Some(root))
 }
 
 /// Create `root`'s owner marker exclusively, or check the existing one:
@@ -711,7 +752,7 @@ pub fn owned_temp_root(state: &Path, world: &World) -> Result<(World, PathBuf)> 
         .nth(3)
         .context("workspace temp root is too shallow")?
         .to_path_buf();
-    let (ip, _) = allocate(&worlds, &home, &owner)?;
+    let (ip, _) = allocate(state, &worlds, &home, &owner)?;
     eprintln!(
         "world: workspace {} moved from address {} to {}: its temp directory now belongs to another workspace; run world workspace setup {} again",
         stored.id, stored.ip, ip, stored.id
@@ -724,13 +765,26 @@ pub fn owned_temp_root(state: &Path, world: &World) -> Result<(World, PathBuf)> 
     Ok((stored, root))
 }
 
+/// Addresses retired by deleting a native workspace in this registry. Kept
+/// out of future allocations so any surviving process from a deleted macOS
+/// workspace can never collide with a newly created workspace.
+fn retired_ips(state: &Path) -> Result<BTreeSet<Ipv4Addr>> {
+    match File::open(state.join("retired-ips.json")) {
+        Ok(file) => serde_json::from_reader(file).context("read retired-ips.json"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(e) => Err(e).context("read retired-ips.json"),
+    }
+}
+
 /// A free address, with its temp root claimed for `owner`.
 fn allocate(
+    state: &Path,
     worlds: &BTreeMap<String, World>,
     home: &Path,
     owner: &[u8],
 ) -> Result<(Ipv4Addr, PathBuf)> {
-    let used: std::collections::HashSet<_> = worlds.values().map(|w| w.ip).collect();
+    let mut used: std::collections::HashSet<_> = worlds.values().map(|w| w.ip).collect();
+    used.extend(retired_ips(state)?);
     for n in 1..=65534u32 {
         let ip = Ipv4Addr::new(127, 77, (n >> 8) as u8, n as u8);
         // On Linux the address only identifies the workspace; its namespace
@@ -750,6 +804,7 @@ fn allocate(
 /// (every registry starts at the same address); then it moves to a free
 /// one, as the address only identifies it on Linux.
 fn fill_temp_root(
+    state: &Path,
     world: &mut World,
     worlds: &BTreeMap<String, World>,
     home: &Path,
@@ -759,7 +814,7 @@ fn fill_temp_root(
         world.temp_root = Some(root);
         return Ok(());
     }
-    let (ip, root) = allocate(worlds, home, owner)?;
+    let (ip, root) = allocate(state, worlds, home, owner)?;
     eprintln!(
         "world: workspace {} moved from address {} to {}: another workspace under this HOME uses its temp directory; run world workspace setup {} again",
         world.id, world.ip, ip, world.id
@@ -782,6 +837,45 @@ pub(crate) fn lock(state: &Path) -> Result<File> {
         .open(state.join("registry.lock"))?;
     lock.lock_exclusive()?;
     Ok(lock)
+}
+
+/// Open (creating if absent) the per-workspace lifecycle lock file. Never
+/// unlink this file so concurrent callers always serialize on the same inode.
+///
+/// Lock ordering invariant: ALWAYS acquire `lifecycle_lock` BEFORE
+/// `lock(state)` (`registry.lock`), never the reverse.
+fn open_lifecycle_lock(state: &Path, id: &str) -> Result<File> {
+    let dir = state.join("native-locks");
+    std::fs::create_dir_all(&dir)?;
+    let encoded = URL_SAFE_NO_PAD.encode(id.as_bytes());
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join(format!("{encoded}.lock")))
+        .with_context(|| format!("open lifecycle lock for workspace {id}"))
+}
+
+fn lifecycle_lock(state: &Path, id: &str) -> Result<File> {
+    let file = open_lifecycle_lock(state, id)?;
+    file.lock_exclusive()
+        .with_context(|| format!("lock lifecycle for workspace {id}"))?;
+    Ok(file)
+}
+
+fn try_lifecycle_lock(state: &Path, id: &str) -> Result<File> {
+    let file = open_lifecycle_lock(state, id)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(file),
+        Err(err)
+            if err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            bail!("workspace {id} is busy with another setup, teardown, or delete operation");
+        }
+        Err(err) => Err(err).with_context(|| format!("lock lifecycle for workspace {id}")),
+    }
 }
 
 /// Commit `value` to `state/name` atomically: write to a temp file in the
@@ -860,11 +954,110 @@ fn get_in(state: &Path, id: &str, home: impl FnOnce() -> Result<PathBuf>) -> Res
         .context("unknown workspace; run world workspace create first")?;
     valid(&stored, id)?;
     if stored.temp_root.is_none() {
-        fill_temp_root(&mut stored, &worlds, &home()?, &root_owner(state, id)?)?;
+        fill_temp_root(
+            state,
+            &mut stored,
+            &worlds,
+            &home()?,
+            &root_owner(state, id)?,
+        )?;
         worlds.insert(id.into(), stored.clone());
         save(state, &worlds)?;
     }
     Ok(stored)
+}
+
+/// Observe local native runtime readiness without modifying host state.
+pub fn observe(state: &Path, world: &World) -> NativeObservation {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = state;
+        let ready = alias_ready(world.ip);
+        NativeObservation {
+            status: if ready { "ready" } else { "stopped" },
+            alias_ready: Some(ready),
+            holder_running: None,
+            observation_error: None,
+            note: "macOS native status reflects loopback alias presence, not active user processes",
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match read_map::<crate::linux::Holder>(state, "holders.json") {
+            Ok(mut holders) => match holders.remove(&world.id) {
+                None => NativeObservation {
+                    status: "stopped",
+                    alias_ready: None,
+                    holder_running: Some(false),
+                    observation_error: None,
+                    note: "Linux native status reflects workspace namespace holder liveness",
+                },
+                Some(holder) => match holder.verify() {
+                    Ok(None) => NativeObservation {
+                        status: "stopped",
+                        alias_ready: None,
+                        holder_running: Some(false),
+                        observation_error: None,
+                        note: "Linux native status reflects workspace namespace holder liveness",
+                    },
+                    Ok(Some(_)) => {
+                        let current_temp = world
+                            .temp_root
+                            .as_deref()
+                            .is_some_and(|root| holder.temp_is(root));
+                        let status = if holder.legacy() || !current_temp {
+                            "needs_setup"
+                        } else {
+                            "ready"
+                        };
+                        NativeObservation {
+                            status,
+                            alias_ready: None,
+                            holder_running: Some(true),
+                            observation_error: None,
+                            note: "Linux native status reflects workspace namespace holder liveness",
+                        }
+                    }
+                    Err(err) => NativeObservation {
+                        status: "unknown",
+                        alias_ready: None,
+                        holder_running: None,
+                        observation_error: Some(format!("{err:#}")),
+                        note: "Linux native status reflects workspace namespace holder liveness",
+                    },
+                },
+            },
+            Err(err) => NativeObservation {
+                status: "unknown",
+                alias_ready: None,
+                holder_running: None,
+                observation_error: Some(format!("{err:#}")),
+                note: "Linux native status reflects workspace namespace holder liveness",
+            },
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (state, world);
+        NativeObservation {
+            status: "unsupported",
+            alias_ready: None,
+            holder_running: None,
+            observation_error: None,
+            note: "native workspace isolation requires macOS or Linux",
+        }
+    }
+}
+
+pub fn show(state: &Path, id: &str) -> Result<NativeShow> {
+    let world = get(state, id)?;
+    let observation = observe(state, &world);
+    Ok(NativeShow {
+        world,
+        backend: "native",
+        execution_os: std::env::consts::OS,
+        observation,
+    })
 }
 
 /// Host temp directories every process shares, as canonical paths; `world
@@ -1639,6 +1832,7 @@ fn holder(state: &Path, id: &str) -> Result<crate::linux::Holder> {
 /// holding the workspace network namespace; no privilege is required.
 pub fn setup(state: &Path, world: &World) -> Result<()> {
     supported()?;
+    let _lifecycle = lifecycle_lock(state, &world.id)?;
     let (world, root) = owned_temp_root(state, world)?;
     let world = &world;
     #[cfg(target_os = "linux")]
@@ -1736,9 +1930,12 @@ pub fn setup(state: &Path, world: &World) -> Result<()> {
     }
 }
 
+/// macOS: remove the workspace loopback alias (idempotent when already absent).
 /// Linux: stop the namespace holder. Processes still running in the World
 /// keep its namespace, but later executions can no longer join it.
 pub fn teardown(state: &Path, world: &World) -> Result<()> {
+    supported()?;
+    let _lifecycle = lifecycle_lock(state, &world.id)?;
     #[cfg(target_os = "linux")]
     {
         let _lock = lock(state)?;
@@ -1755,14 +1952,726 @@ pub fn teardown(state: &Path, world: &World) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = state;
+        let ip = {
+            let _lock = lock(state)?;
+            let worlds = registry(state)?;
+            let stored = worlds
+                .get(&world.id)
+                .context("unknown workspace; run world workspace create first")?;
+            valid(stored, &world.id)?;
+            ensure!(
+                stored.ip == world.ip,
+                "workspace {} address changed from {} to {}",
+                world.id,
+                world.ip,
+                stored.ip
+            );
+            stored.ip
+        };
+        if !alias_ready(ip) {
+            return Ok(());
+        }
+        let status = std::process::Command::new("/usr/bin/sudo")
+            .args(["/sbin/ifconfig", "lo0", "-alias", &ip.to_string()])
+            .status()?;
+        if !status.success() || alias_ready(ip) {
+            bail!("loopback teardown failed; alias {} is still configured", ip);
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (state, world);
+        unreachable!("supported() checked above")
+    }
+}
+
+/// Remove a stopped native workspace registration and its owned private temp
+/// directory. Never modifies or removes `world.workdir`. The workspace's
+/// address is recorded in `retired-ips.json` and under
+/// `<home>/.world/tmp/retired/<ip>` so future workspaces in this registry or
+/// other registries sharing `HOME` will not reuse it.
+pub fn delete(state: &Path, id: &str, discard_runtime_data: bool) -> Result<()> {
+    supported()?;
+    let _lifecycle = try_lifecycle_lock(state, id)?;
+    delete_locked(state, id, discard_runtime_data)
+}
+
+fn delete_locked(state: &Path, id: &str, discard_runtime_data: bool) -> Result<()> {
+    let _lock = lock(state)?;
+    let mut worlds = registry(state)?;
+    let world = worlds
+        .get(id)
+        .cloned()
+        .context("unknown workspace; run world workspace create first")?;
+    valid(&world, id)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        if alias_ready(world.ip) {
+            bail!(
+                "workspace {} loopback alias {} is still configured; run world workspace teardown {} first",
+                world.id,
+                world.ip,
+                world.id
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    let mut stale_holders: Option<BTreeMap<String, crate::linux::Holder>> = {
+        let mut holders = read_map::<crate::linux::Holder>(state, "holders.json")?;
+        if let Some(holder) = holders.get(&world.id) {
+            if holder.verify()?.is_some() {
+                bail!(
+                    "workspace {} namespace is still running; run world workspace teardown {} first",
+                    world.id,
+                    world.id
+                );
+            }
+            crate::linux::reap_stale_holder(holder);
+            holders.remove(&world.id);
+            Some(holders)
+        } else {
+            None
+        }
+    };
+
+    let owner = root_owner(state, &world.id)?;
+    let mut owned_root = if let Some(root) = world.temp_root.as_deref() {
+        open_owned_temp_root(root, world.ip, &owner)?
+    } else {
+        None
+    };
+
+    if let Some((_, ref ip_fd, ref root_path)) = owned_root
+        && temp_root_has_data(ip_fd)?
+        && !discard_runtime_data
+    {
         bail!(
-            "teardown is Linux-only; remove the alias with sudo ifconfig lo0 -alias {}",
-            world.ip
+            "workspace {} private temp directory {} is not empty; pass --discard-runtime-data to remove it",
+            world.id,
+            root_path.display()
         );
     }
+
+    // Retire the IP before deleting the temp root so an interrupted delete
+    // cannot free the address for another workspace to claim.
+    let mut retired = retired_ips(state)?;
+    if retired.insert(world.ip) {
+        persist(state, "retired-ips.json", &retired)?;
+    }
+
+    if let Some((tmp_root_fd, ip_fd, _)) = owned_root.take() {
+        retire_ip_under_tmp_root(&tmp_root_fd, world.ip)?;
+        remove_owned_temp_root(tmp_root_fd, ip_fd, world.ip)?;
+    } else if let Some(ref root) = world.temp_root {
+        let home = temp_root_home(root, world.ip)?;
+        retire_ip_in_home(home, world.ip)?;
+    }
+
+    worlds.remove(id);
+    save(state, &worlds)?;
+
+    #[cfg(target_os = "linux")]
+    if let Some(holders) = stale_holders.take() {
+        persist(state, "holders.json", &holders)?;
+    }
+
+    Ok(())
+}
+
+/// Open an existing directory component below `parent` without creating it or
+/// following symlinks, verifying it is owned by the calling user. Returns
+/// `Ok(None)` when the entry does not exist.
+fn open_existing_dir(parent: &OwnedFd, name: &str, label: &str) -> Result<Option<OwnedFd>> {
+    let cname = CString::new(name).context("path contains NUL")?;
+    // SAFETY: `parent` is a valid directory fd and `cname` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)) {
+            bail!("{label} must be a real directory, not a symlink");
+        }
+        return Err(err).with_context(|| format!("open {label}"));
+    }
+    // SAFETY: `fd` was just returned by `openat`.
+    let child = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `child` is a valid fd and `st` is sized for `libc::stat`.
+    if unsafe { libc::fstat(child.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| format!("stat {label}"));
+    }
+    // SAFETY: getuid takes no arguments.
+    if st.st_uid != unsafe { libc::getuid() } {
+        bail!("{label} is not owned by this user");
+    }
+    Ok(Some(child))
+}
+
+fn temp_root_home(root: &Path, ip: Ipv4Addr) -> Result<&Path> {
+    check_root(root)?;
+    let ip_name = ip.to_string();
+    let shape_ok = root.is_absolute()
+        && !root.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+        && root.file_name() == Some(std::ffi::OsStr::new(&ip_name))
+        && root.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("tmp"))
+        && root
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            == Some(std::ffi::OsStr::new(".world"));
+    ensure!(
+        shape_ok,
+        "workspace temp root has an unexpected shape: {}",
+        root.display()
+    );
+    let home = root
+        .ancestors()
+        .nth(3)
+        .context("workspace temp root is too shallow")?;
+    reject_shared_temp(home, "workspace temp root")?;
+    Ok(home)
+}
+
+fn open_home_dir(home: &Path, context: &str) -> Result<Option<OwnedFd>> {
+    let home_cstr = CString::new(home.as_os_str().as_bytes()).context("HOME contains NUL")?;
+    // SAFETY: `home_cstr` is NUL-terminated.
+    let home_fd = unsafe {
+        libc::open(
+            home_cstr.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if home_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(None);
+        }
+        return Err(err).with_context(|| context.to_owned());
+    }
+    // SAFETY: `home_fd` was returned by `open`.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(home_fd) }))
+}
+
+fn open_existing_tmp_root(home: &Path, context: &str) -> Result<Option<OwnedFd>> {
+    let Some(home_fd) = open_home_dir(home, context)? else {
+        return Ok(None);
+    };
+    let Some(world_fd) = open_existing_dir(&home_fd, ".world", "temp root .world")? else {
+        return Ok(None);
+    };
+    require_private(&world_fd, "temp root .world")?;
+    let Some(tmp_root_fd) = open_existing_dir(&world_fd, "tmp", "temp root .world/tmp")? else {
+        return Ok(None);
+    };
+    require_private(&tmp_root_fd, "temp root .world/tmp")?;
+    Ok(Some(tmp_root_fd))
+}
+
+fn retire_ip_under_tmp_root(tmp_root_fd: &OwnedFd, ip: Ipv4Addr) -> Result<()> {
+    let retired_fd = step(
+        tmp_root_fd,
+        "retired",
+        0o700,
+        "temp root .world/tmp/retired",
+    )?;
+    require_private(&retired_fd, "temp root .world/tmp/retired")?;
+    let ip_cstr = CString::new(ip.to_string()).unwrap();
+    // SAFETY: `retired_fd` is a valid directory fd and `ip_cstr` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            retired_fd.as_raw_fd(),
+            ip_cstr.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error()).context("create retired IP marker");
+    }
+    // SAFETY: `fd` was returned by `openat`.
+    let file = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is a valid open fd.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("stat retired IP marker");
+    }
+    // SAFETY: getuid takes no arguments.
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != unsafe { libc::getuid() } {
+        bail!("retired IP marker must be a regular file owned by this user");
+    }
+    // SAFETY: `file` is a valid open file fd.
+    if unsafe { libc::fsync(file.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("sync retired IP marker");
+    }
+    // SAFETY: `retired_fd` is a valid open directory fd.
+    if unsafe { libc::fsync(retired_fd.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("sync retired IP directory");
+    }
+    Ok(())
+}
+
+fn retire_ip_in_home(home: &Path, ip: Ipv4Addr) -> Result<()> {
+    let Some(tmp_root_fd) = open_existing_tmp_root(home, "open HOME for retired IP marker")? else {
+        return Ok(());
+    };
+    retire_ip_under_tmp_root(&tmp_root_fd, ip)
+}
+
+fn is_ip_retired_in_home(home: &Path, ip: Ipv4Addr) -> Result<bool> {
+    let Some(tmp_root_fd) = open_existing_tmp_root(home, "open HOME for retired IP check")? else {
+        return Ok(false);
+    };
+    let Some(retired_fd) =
+        open_existing_dir(&tmp_root_fd, "retired", "temp root .world/tmp/retired")?
+    else {
+        return Ok(false);
+    };
+    require_private(&retired_fd, "temp root .world/tmp/retired")?;
+    let ip_cstr = CString::new(ip.to_string()).unwrap();
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `retired_fd` is a valid directory fd and `ip_cstr` is NUL-terminated.
+    if unsafe {
+        libc::fstatat(
+            retired_fd.as_raw_fd(),
+            ip_cstr.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ENOENT) {
+        return Ok(false);
+    }
+    Err(err).context("stat retired IP marker")
+}
+
+/// Open `root` (`<home>/.world/tmp/<ip>`) without creating directories or
+/// following symlinks, returning `Ok(Some((tmp_root_fd, ip_fd, root)))` only
+/// when `root` exists and its `ROOT_OWNER` marker matches `owner`. Returns
+/// `Ok(None)` if `root` is absent or belongs to another workspace.
+fn open_owned_temp_root(
+    root: &Path,
+    ip: Ipv4Addr,
+    owner: &[u8],
+) -> Result<Option<(OwnedFd, OwnedFd, PathBuf)>> {
+    let home = temp_root_home(root, ip)?;
+    let Some(tmp_root_fd) = open_existing_tmp_root(home, "open HOME for temp root cleanup")? else {
+        return Ok(None);
+    };
+    let ip_name = ip.to_string();
+    let Some(ip_fd) = open_existing_dir(&tmp_root_fd, &ip_name, "workspace temp root")? else {
+        return Ok(None);
+    };
+
+    let marker_name = CString::new(ROOT_OWNER).unwrap();
+    // SAFETY: `ip_fd` is a valid directory fd and `marker_name` is NUL-terminated.
+    let marker_fd = unsafe {
+        libc::openat(
+            ip_fd.as_raw_fd(),
+            marker_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if marker_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR)
+        ) {
+            return Ok(None);
+        }
+        return Err(err).context("read workspace temp root owner marker");
+    }
+    // SAFETY: `marker_fd` was returned by `openat`.
+    let marker_file = unsafe { File::from_raw_fd(marker_fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `marker_file` is a valid fd.
+    if unsafe { libc::fstat(marker_file.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("stat workspace temp root owner");
+    }
+    // SAFETY: getuid takes no arguments.
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != unsafe { libc::getuid() } {
+        return Ok(None);
+    }
+    use std::io::Read;
+    let mut contents = Vec::new();
+    marker_file
+        .take(512)
+        .read_to_end(&mut contents)
+        .context("read workspace temp root owner")?;
+    if contents != owner {
+        return Ok(None);
+    }
+    Ok(Some((tmp_root_fd, ip_fd, root.to_path_buf())))
+}
+
+/// List entry names (excluding `.` and `..`) in an open directory descriptor.
+fn read_dir_entries(dir_fd: &OwnedFd) -> Result<Vec<CString>> {
+    // SAFETY: F_DUPFD_CLOEXEC duplicates `dir_fd` for `fdopendir`, which takes
+    // ownership of the duplicate and closes it in `closedir`.
+    let dup = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error()).context("dup directory fd");
+    }
+    // SAFETY: `dup` is a valid open directory fd owned exclusively here.
+    let dirp = unsafe { libc::fdopendir(dup) };
+    if dirp.is_null() {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `dup` is still owned here.
+        unsafe { libc::close(dup) };
+        return Err(err).context("fdopendir");
+    }
+    // `dup` shares the open file description offset with `dir_fd`, so rewind
+    // in case a prior scan already walked the directory.
+    // SAFETY: `dirp` is a valid non-null DIR* stream.
+    unsafe { libc::rewinddir(dirp) };
+    let mut names = Vec::new();
+    let result = (|| -> Result<()> {
+        loop {
+            // Clear errno before each readdir to distinguish EOF from error.
+            #[cfg(target_os = "macos")]
+            unsafe {
+                *libc::__error() = 0;
+            }
+            #[cfg(target_os = "linux")]
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            // SAFETY: `dirp` is a valid DIR* stream.
+            let entry = unsafe { libc::readdir(dirp) };
+            if entry.is_null() {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(err).context("readdir");
+                }
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated string inside the dirent.
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let bytes = name.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            names.push(name.to_owned());
+        }
+        Ok(())
+    })();
+    // SAFETY: `dirp` is valid and closed exactly once.
+    unsafe { libc::closedir(dirp) };
+    result?;
+    Ok(names)
+}
+
+/// Whether an owned temp root contains any runtime files beyond its empty
+/// `owner`, `tmp/`, and `var/tmp/` skeleton.
+fn temp_root_has_data(ip_fd: &OwnedFd) -> Result<bool> {
+    for name in read_dir_entries(ip_fd)? {
+        match name.as_bytes() {
+            b"owner" => {}
+            b"tmp" => {
+                let Some(tmp_fd) = open_existing_dir_relaxed(ip_fd, &name)? else {
+                    return Ok(true);
+                };
+                if !read_dir_entries(&tmp_fd)?.is_empty() {
+                    return Ok(true);
+                }
+            }
+            b"var" => {
+                let Some(var_fd) = open_existing_dir_relaxed(ip_fd, &name)? else {
+                    return Ok(true);
+                };
+                for var_entry in read_dir_entries(&var_fd)? {
+                    if var_entry.as_bytes() != b"tmp" {
+                        return Ok(true);
+                    }
+                    let Some(var_tmp_fd) = open_existing_dir_relaxed(&var_fd, &var_entry)? else {
+                        return Ok(true);
+                    };
+                    if !read_dir_entries(&var_tmp_fd)?.is_empty() {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => return Ok(true),
+        }
+    }
+    Ok(false)
+}
+
+/// Open a child directory inside an already-owned temp root without following
+/// symlinks. Returns `Ok(None)` if the entry is missing, not a directory (e.g.
+/// a symlink or file placed by a workload), or unreadable (`EACCES`, treated
+/// conservatively as containing runtime data).
+fn open_existing_dir_relaxed(parent: &OwnedFd, name: &CString) -> Result<Option<OwnedFd>> {
+    match open_dir_readonly(parent, name) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(err) if is_non_dir_or_missing(&err) || err.raw_os_error() == Some(libc::EACCES) => {
+            Ok(None)
+        }
+        Err(err) => Err(err).context("open temp root subdirectory"),
+    }
+}
+
+fn open_dir_readonly(parent: &OwnedFd, name: &CString) -> std::io::Result<OwnedFd> {
+    // SAFETY: `parent` is a valid directory fd and `name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was returned by `openat`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn is_non_dir_or_missing(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::ENOENT) | Some(libc::ELOOP) | Some(libc::ENOTDIR)
+    )
+}
+
+/// Open a child directory inside an already-owned temp root for recursive
+/// cleanup without following symlinks. If the directory lacks owner-read
+/// permission (`EACCES`), safely repair `0o700` only on real directories owned
+/// by the calling user.
+fn open_dir_for_cleanup(parent: &OwnedFd, name: &CString) -> Result<Option<OwnedFd>> {
+    match open_dir_readonly(parent, name) {
+        Ok(fd) => return Ok(Some(fd)),
+        Err(err) if is_non_dir_or_missing(&err) => return Ok(None),
+        Err(err) if err.raw_os_error() == Some(libc::EACCES) => {}
+        Err(err) => return Err(err).context("open temp root subdirectory"),
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `parent` is a valid directory fd and `name` is NUL-terminated.
+        if unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(err).context("stat temp root subdirectory");
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Ok(None);
+        }
+        // SAFETY: getuid takes no arguments.
+        let uid = unsafe { libc::getuid() };
+        if st.st_uid != uid {
+            bail!("workspace temp subdirectory is not owned by this user");
+        }
+        let repaired = (st.st_mode & 0o7777) | 0o700;
+        // SAFETY: `parent` is a valid directory fd, `name` is NUL-terminated,
+        // and `AT_SYMLINK_NOFOLLOW` prevents modifying any symlink target.
+        if unsafe {
+            libc::fchmodat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                repaired,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return Ok(None);
+            }
+            return Err(err).context("chmod temp root subdirectory");
+        }
+        let child = match open_dir_readonly(parent, name) {
+            Ok(fd) => fd,
+            Err(err) if is_non_dir_or_missing(&err) => return Ok(None),
+            Err(err) => return Err(err).context("open temp root subdirectory"),
+        };
+        let mut opened_st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `child` is a valid open directory fd.
+        if unsafe { libc::fstat(child.as_raw_fd(), &mut opened_st) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("stat temp root subdirectory");
+        }
+        if opened_st.st_uid != uid {
+            bail!("workspace temp subdirectory is not owned by this user");
+        }
+        Ok(Some(child))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `parent` is a valid directory fd and `name` is NUL-terminated.
+        let path_fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if path_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if is_non_dir_or_missing(&err) {
+                return Ok(None);
+            }
+            return Err(err).context("open temp root subdirectory");
+        }
+        // SAFETY: `path_fd` was returned by `openat`.
+        let path_fd = unsafe { OwnedFd::from_raw_fd(path_fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `path_fd` is a valid O_PATH fd.
+        if unsafe { libc::fstat(path_fd.as_raw_fd(), &mut st) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("stat temp root subdirectory");
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Ok(None);
+        }
+        // SAFETY: getuid takes no arguments.
+        if st.st_uid != unsafe { libc::getuid() } {
+            bail!("workspace temp subdirectory is not owned by this user");
+        }
+        let proc_fd_path = CString::new(format!("/proc/self/fd/{}", path_fd.as_raw_fd()))
+            .context("format proc fd path")?;
+        let repaired = (st.st_mode & 0o7777) | 0o700;
+        // SAFETY: `proc_fd_path` refers directly to the pinned `path_fd` inode.
+        if unsafe { libc::chmod(proc_fd_path.as_ptr(), repaired) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("chmod temp root subdirectory");
+        }
+        // SAFETY: `proc_fd_path` is NUL-terminated and pinned to the same directory inode.
+        let fd = unsafe {
+            libc::open(
+                proc_fd_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error()).context("open temp root subdirectory");
+        }
+        // SAFETY: `fd` was returned by `open`.
+        Ok(Some(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(std::io::Error::from_raw_os_error(libc::EACCES)).context("open temp root subdirectory")
+    }
+}
+
+/// Remove an owned temp root via directory descriptors without following
+/// symlinks, unlinking `ROOT_OWNER` last so an interrupted deletion can be
+/// retried safely.
+fn remove_owned_temp_root(tmp_root_fd: OwnedFd, ip_fd: OwnedFd, ip: Ipv4Addr) -> Result<()> {
+    ensure_dir_writable(&ip_fd)?;
+    remove_children_at(&ip_fd, Some(ROOT_OWNER.as_bytes()), 0)?;
+    let owner_cstr = CString::new(ROOT_OWNER).unwrap();
+    // SAFETY: `ip_fd` is a valid directory fd and `owner_cstr` is NUL-terminated.
+    if unsafe { libc::unlinkat(ip_fd.as_raw_fd(), owner_cstr.as_ptr(), 0) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            return Err(err).context("unlink temp root owner marker");
+        }
+    }
+    drop(ip_fd);
+    let ip_cstr = CString::new(ip.to_string()).unwrap();
+    // SAFETY: `tmp_root_fd` is a valid directory fd and `ip_cstr` is NUL-terminated.
+    if unsafe {
+        libc::unlinkat(
+            tmp_root_fd.as_raw_fd(),
+            ip_cstr.as_ptr(),
+            libc::AT_REMOVEDIR,
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOENT) {
+            return Err(err).context("remove workspace temp root directory");
+        }
+    }
+    Ok(())
+}
+
+fn ensure_dir_writable(dir_fd: &OwnedFd) -> Result<()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is a valid open directory fd.
+    if unsafe { libc::fstat(dir_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("stat temp directory");
+    }
+    let mode = st.st_mode & 0o7777;
+    if mode & 0o700 != 0o700 {
+        // SAFETY: `dir_fd` is a valid open directory fd inside our owned temp root.
+        if unsafe { libc::fchmod(dir_fd.as_raw_fd(), mode | 0o700) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("chmod temp directory for removal");
+        }
+    }
+    Ok(())
+}
+
+fn remove_children_at(dir_fd: &OwnedFd, skip_name: Option<&[u8]>, depth: usize) -> Result<()> {
+    ensure!(
+        depth <= 128,
+        "workspace temp directory exceeds maximum cleanup depth"
+    );
+    for name in read_dir_entries(dir_fd)? {
+        if skip_name.is_some_and(|skip| name.as_bytes() == skip) {
+            continue;
+        }
+        // SAFETY: `dir_fd` is a valid directory fd and `name` is NUL-terminated.
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) } == 0 {
+            continue;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            continue;
+        }
+        if !matches!(err.raw_os_error(), Some(libc::EISDIR) | Some(libc::EPERM)) {
+            return Err(err).context("unlink entry in workspace temp directory");
+        }
+        let Some(child_fd) = open_dir_for_cleanup(dir_fd, &name)? else {
+            return Err(err).context("unlink entry in workspace temp directory");
+        };
+        ensure_dir_writable(&child_fd)?;
+        remove_children_at(&child_fd, None, depth + 1)?;
+        drop(child_fd);
+        // SAFETY: `dir_fd` is a valid directory fd and `name` is NUL-terminated.
+        if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
+            let rm_err = std::io::Error::last_os_error();
+            if rm_err.raw_os_error() != Some(libc::ENOENT) {
+                return Err(rm_err).context("remove subdirectory in workspace temp directory");
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn exec(
@@ -2109,10 +3018,332 @@ fn resolve_executable_with_path(
         bail!("use an explicit native, non-SIP interpreter for scripts");
     }
     let magic = u32::from_le_bytes(header[..4].try_into().unwrap());
-    if ![0xfeedfacf, 0xfeedface, 0xbebafeca, 0xcafebabe].contains(&magic) {
+    if ![0xfeedfacf, 0xfeedface, 0xbebafeca, 0xbfbafeca, 0xcafebabe].contains(&magic) {
         bail!("unsupported executable format");
     }
+    check_macho_dyld_injectable(&mut file, &path)?;
     Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+pub fn check_executable_injectable(path: &Path) -> Result<()> {
+    let mut file = File::open(path)?;
+    check_macho_dyld_injectable(&mut file, path)
+}
+
+#[cfg(target_os = "macos")]
+fn check_macho_dyld_injectable(file: &mut File, path: &Path) -> Result<()> {
+    use std::io::Seek;
+    file.rewind()?;
+    check_macho_reader(file, path)
+}
+
+#[cfg(target_os = "macos")]
+fn check_macho_reader<R: std::io::Read + std::io::Seek>(reader: &mut R, path: &Path) -> Result<()> {
+    use std::io::SeekFrom;
+
+    const MH_MAGIC: u32 = 0xfeed_face;
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const FAT_MAGIC: u32 = 0xcafe_babe;
+    const FAT_MAGIC_64: u32 = 0xcafe_babf;
+    const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000c;
+
+    let mut magic_bytes = [0u8; 4];
+    reader
+        .read_exact(&mut magic_bytes)
+        .context("read Mach-O header")?;
+    let magic_le = u32::from_le_bytes(magic_bytes);
+    let magic_be = u32::from_be_bytes(magic_bytes);
+
+    let slice_offset = if matches!(magic_le, MH_MAGIC | MH_MAGIC_64) {
+        0u64
+    } else if matches!(magic_be, FAT_MAGIC | FAT_MAGIC_64) {
+        let mut count_bytes = [0u8; 4];
+        reader
+            .read_exact(&mut count_bytes)
+            .context("read Mach-O fat header")?;
+        let nfat = u32::from_be_bytes(count_bytes) as usize;
+        ensure!(nfat > 0 && nfat <= 64, "invalid Mach-O fat header");
+        let is_fat64 = magic_be == FAT_MAGIC_64;
+        let preferred = if cfg!(target_arch = "aarch64") {
+            CPU_TYPE_ARM64
+        } else {
+            CPU_TYPE_X86_64
+        };
+        let mut selected = None;
+        let mut fallback = None;
+        for _ in 0..nfat {
+            if is_fat64 {
+                let mut entry = [0u8; 32];
+                reader
+                    .read_exact(&mut entry)
+                    .context("read Mach-O fat64 entry")?;
+                let cputype = u32::from_be_bytes(entry[0..4].try_into().unwrap());
+                let offset = u64::from_be_bytes(entry[8..16].try_into().unwrap());
+                if cputype == preferred {
+                    selected = Some(offset);
+                } else if cfg!(target_arch = "aarch64") && cputype == CPU_TYPE_X86_64 {
+                    fallback = Some(offset);
+                }
+            } else {
+                let mut entry = [0u8; 20];
+                reader
+                    .read_exact(&mut entry)
+                    .context("read Mach-O fat entry")?;
+                let cputype = u32::from_be_bytes(entry[0..4].try_into().unwrap());
+                let offset = u32::from_be_bytes(entry[8..12].try_into().unwrap()) as u64;
+                if cputype == preferred {
+                    selected = Some(offset);
+                } else if cfg!(target_arch = "aarch64") && cputype == CPU_TYPE_X86_64 {
+                    fallback = Some(offset);
+                }
+            }
+        }
+        selected
+            .or(fallback)
+            .context("executable has no compatible Mach-O slice for this host")?
+    } else {
+        bail!("unsupported executable format");
+    };
+
+    reader
+        .seek(SeekFrom::Start(slice_offset))
+        .context("seek Mach-O slice")?;
+    let mut header = [0u8; 32];
+    reader
+        .read_exact(&mut header[..28])
+        .context("read Mach-O slice header")?;
+    let slice_magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
+    let is_64 = match slice_magic {
+        MH_MAGIC_64 => {
+            reader
+                .read_exact(&mut header[28..32])
+                .context("read Mach-O 64-bit header")?;
+            true
+        }
+        MH_MAGIC => false,
+        _ => bail!("unsupported Mach-O slice format"),
+    };
+    let ncmds = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
+    let sizeofcmds = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
+    const MAX_LOAD_COMMANDS: usize = 4096;
+    const MAX_LOAD_COMMANDS_BYTES: usize = 16 * 1024 * 1024;
+    ensure!(
+        ncmds <= MAX_LOAD_COMMANDS && sizeofcmds <= MAX_LOAD_COMMANDS_BYTES,
+        "Mach-O load commands exceed supported bounds"
+    );
+    let mut cmds = vec![0u8; sizeofcmds];
+    reader
+        .read_exact(&mut cmds)
+        .context("read Mach-O load commands")?;
+
+    const LC_SEGMENT: u32 = 0x01;
+    const LC_SEGMENT_64: u32 = 0x19;
+    const LC_CODE_SIGNATURE: u32 = 0x1d;
+
+    let mut pos = 0usize;
+    let mut code_sig: Option<(u64, u64)> = None;
+    for _ in 0..ncmds {
+        if pos + 8 > cmds.len() {
+            break;
+        }
+        let cmd = u32::from_le_bytes(cmds[pos..pos + 4].try_into().unwrap());
+        let cmdsize = u32::from_le_bytes(cmds[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        if cmdsize < 8 || pos + cmdsize > cmds.len() {
+            break;
+        }
+        let slice = &cmds[pos..pos + cmdsize];
+        if (cmd == LC_SEGMENT_64 && is_64 && slice.len() >= 72)
+            || (cmd == LC_SEGMENT && !is_64 && slice.len() >= 56)
+        {
+            if mach_name_eq(&slice[8..24], b"__RESTRICT") {
+                let (nsects_off, sect_start, sect_size): (usize, usize, usize) =
+                    if cmd == LC_SEGMENT_64 {
+                        (64, 72, 80)
+                    } else {
+                        (48, 56, 68)
+                    };
+                let nsects =
+                    u32::from_le_bytes(slice[nsects_off..nsects_off + 4].try_into().unwrap())
+                        as usize;
+                for i in 0..nsects {
+                    let off = sect_start.saturating_add(i.saturating_mul(sect_size));
+                    if off + 16 > slice.len() {
+                        break;
+                    }
+                    if mach_name_eq(&slice[off..off + 16], b"__restrict") {
+                        bail!(
+                            "restricted executable unsupported (__RESTRICT,__restrict blocks DYLD injection): {}; refusing unisolated execution",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        } else if cmd == LC_CODE_SIGNATURE && slice.len() >= 16 {
+            let dataoff = u32::from_le_bytes(slice[8..12].try_into().unwrap()) as u64;
+            let datasize = u32::from_le_bytes(slice[12..16].try_into().unwrap()) as u64;
+            code_sig = Some((slice_offset.saturating_add(dataoff), datasize));
+        }
+        pos += cmdsize;
+    }
+
+    let Some((sig_offset, sig_size)) = code_sig else {
+        return Ok(());
+    };
+    if sig_size < 12 {
+        return Ok(());
+    }
+
+    const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade_0cc0;
+    const CSMAGIC_CODEDIRECTORY: u32 = 0xfade_0c02;
+    const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade_7171;
+    const CSMAGIC_EMBEDDED_DER_ENTITLEMENTS: u32 = 0xfade_7172;
+    const CS_RESTRICT: u32 = 0x0000_0800;
+    const CS_RUNTIME: u32 = 0x0001_0000;
+    const MAX_ENTITLEMENTS_BYTES: usize = 1024 * 1024;
+
+    reader
+        .seek(SeekFrom::Start(sig_offset))
+        .context("seek Mach-O code signature")?;
+    let mut sb = [0u8; 12];
+    if reader.read_exact(&mut sb).is_err() {
+        return Ok(());
+    }
+    let sb_magic = u32::from_be_bytes(sb[0..4].try_into().unwrap());
+    let sb_count = u32::from_be_bytes(sb[8..12].try_into().unwrap()) as usize;
+    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE || sb_count > 64 {
+        return Ok(());
+    }
+    let mut index = vec![0u8; sb_count * 8];
+    if reader.read_exact(&mut index).is_err() {
+        return Ok(());
+    }
+
+    let mut has_restrict = false;
+    let mut has_runtime = false;
+    let mut allows_dyld_env = false;
+
+    for chunk in index.as_chunks::<8>().0 {
+        let blob_offset = u32::from_be_bytes(chunk[4..8].try_into().unwrap()) as u64;
+        if blob_offset >= sig_size {
+            continue;
+        }
+        if reader
+            .seek(SeekFrom::Start(sig_offset.saturating_add(blob_offset)))
+            .is_err()
+        {
+            continue;
+        }
+        let mut blob_hdr = [0u8; 8];
+        if reader.read_exact(&mut blob_hdr).is_err() {
+            continue;
+        }
+        let blob_magic = u32::from_be_bytes(blob_hdr[0..4].try_into().unwrap());
+        let blob_len = u32::from_be_bytes(blob_hdr[4..8].try_into().unwrap()) as usize;
+        if blob_magic == CSMAGIC_CODEDIRECTORY && blob_len >= 16 {
+            let mut cd = [0u8; 8];
+            if reader.read_exact(&mut cd).is_ok() {
+                let flags = u32::from_be_bytes(cd[4..8].try_into().unwrap());
+                if flags & CS_RESTRICT != 0 {
+                    has_restrict = true;
+                }
+                if flags & CS_RUNTIME != 0 {
+                    has_runtime = true;
+                }
+            }
+        } else if blob_magic == CSMAGIC_EMBEDDED_ENTITLEMENTS
+            && (8..=MAX_ENTITLEMENTS_BYTES).contains(&blob_len)
+        {
+            let mut xml = vec![0u8; blob_len - 8];
+            if reader.read_exact(&mut xml).is_ok()
+                && plist_allows_dyld_env(&String::from_utf8_lossy(&xml))
+            {
+                allows_dyld_env = true;
+            }
+        } else if blob_magic == CSMAGIC_EMBEDDED_DER_ENTITLEMENTS
+            && (8..=MAX_ENTITLEMENTS_BYTES).contains(&blob_len)
+        {
+            let mut der = vec![0u8; blob_len - 8];
+            if reader.read_exact(&mut der).is_ok() && der_allows_dyld_env(&der) {
+                allows_dyld_env = true;
+            }
+        }
+    }
+
+    if has_restrict {
+        bail!(
+            "restricted executable unsupported (CS_RESTRICT blocks DYLD injection): {}; refusing unisolated execution — use a non-restricted build or a Linux VM workspace (--os linux)",
+            path.display()
+        );
+    }
+    if has_runtime && !allows_dyld_env {
+        bail!(
+            "Hardened Runtime executable unsupported (missing com.apple.security.cs.allow-dyld-environment-variables): {}; refusing unisolated execution — use a compatible build, a command wrapper with a non-SIP shell, or a Linux VM workspace (--os linux)",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn mach_name_eq(field: &[u8], expected: &[u8]) -> bool {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    &field[..end] == expected
+}
+
+#[cfg(target_os = "macos")]
+fn plist_allows_dyld_env(xml: &str) -> bool {
+    // Strip XML comments so commented-out entitlements cannot match.
+    let mut cleaned = String::with_capacity(xml.len());
+    let mut rest = xml;
+    while let Some(start) = rest.find("<!--") {
+        cleaned.push_str(&rest[..start]);
+        let after = &rest[start + 4..];
+        let Some(end) = after.find("-->") else {
+            return false;
+        };
+        rest = &after[end + 3..];
+    }
+    cleaned.push_str(rest);
+
+    const KEY_TAG: &str = "<key>com.apple.security.cs.allow-dyld-environment-variables</key>";
+    let mut search = cleaned.as_str();
+    while let Some(pos) = search.find(KEY_TAG) {
+        let after = search[pos + KEY_TAG.len()..].trim_start();
+        if let Some(after_true) = after.strip_prefix("<true")
+            && after_true.trim_start().starts_with("/>")
+        {
+            return true;
+        }
+        search = &search[pos + KEY_TAG.len()..];
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn der_allows_dyld_env(der: &[u8]) -> bool {
+    const KEY: &[u8] = b"com.apple.security.cs.allow-dyld-environment-variables";
+    let mut needle = Vec::with_capacity(2 + KEY.len());
+    needle.push(0x0c); // UTF8String tag
+    needle.push(KEY.len() as u8);
+    needle.extend_from_slice(KEY);
+    let mut offset = 0usize;
+    while let Some(pos) = der[offset..]
+        .windows(needle.len())
+        .position(|w| w == needle.as_slice())
+    {
+        let after = offset + pos + needle.len();
+        if after + 3 <= der.len()
+            && der[after] == 0x01
+            && der[after + 1] == 0x01
+            && der[after + 2] != 0
+        {
+            return true;
+        }
+        offset = after;
+    }
+    false
 }
 
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
@@ -2604,5 +3835,527 @@ mod vm_registry_tests {
         assert!(crate::apple_vm::create(&state, "linux", 2, 256).is_err());
         let data = std::fs::read(state.join("registry.json")).unwrap();
         assert!(serde_json::from_slice::<BTreeMap<String, World>>(&data).is_err());
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod native_lifecycle_tests {
+    use super::*;
+
+    fn workdir() -> tempfile::TempDir {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-work");
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    #[test]
+    fn delete_retires_ip_cleans_owned_temp_and_keeps_workdir() {
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+        let marker = work.path().join("keep.txt");
+        std::fs::write(&marker, b"project-data").unwrap();
+
+        let world = create_in(state.path(), "A", work.path(), || Ok(home_path.clone())).unwrap();
+        let root = world.temp_root.clone().unwrap();
+        assert!(root.exists());
+
+        // Non-empty temp directory requires --discard-runtime-data.
+        std::fs::write(root.join("tmp/runtime.sock"), b"temp").unwrap();
+        let ro_dir = root.join("tmp/ro-sub");
+        std::fs::create_dir(&ro_dir).unwrap();
+        std::fs::write(ro_dir.join("nested.txt"), b"nested").unwrap();
+        let outside = workdir();
+        let outside_file = outside.path().join("must-survive.txt");
+        std::fs::write(&outside_file, b"outside").unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.join("tmp/escape-link")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        let err = delete(state.path(), "A", false).unwrap_err();
+        assert!(err.to_string().contains("--discard-runtime-data"), "{err}");
+        assert!(get(state.path(), "A").is_ok());
+
+        delete(state.path(), "A", true).unwrap();
+        assert!(get(state.path(), "A").is_err());
+        assert!(!root.exists(), "owned temp root was not removed");
+        assert!(marker.exists(), "workdir must never be modified or deleted");
+        assert!(
+            outside_file.exists(),
+            "symlink target outside temp root must never be deleted"
+        );
+
+        // Creating a new workspace (or recreating the same name) must not reuse
+        // the retired address.
+        let recreated =
+            create_in(state.path(), "A", work.path(), || Ok(home_path.clone())).unwrap();
+        assert_ne!(recreated.ip, world.ip);
+        let other = create_in(state.path(), "B", work.path(), || Ok(home_path.clone())).unwrap();
+        assert_ne!(other.ip, world.ip);
+        assert_ne!(other.ip, recreated.ip);
+    }
+
+    #[test]
+    fn delete_empty_temp_root_needs_no_discard_flag_and_preserves_vm_records() {
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let vm = crate::apple_vm::create(state.path(), "linux", 1, 256).unwrap();
+
+        let world =
+            create_in(state.path(), "empty", work.path(), || Ok(home_path.clone())).unwrap();
+        let root = world.temp_root.clone().unwrap();
+        delete(state.path(), "empty", false).unwrap();
+        assert!(!root.exists());
+        assert!(get(state.path(), "empty").is_err());
+
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(
+            crate::apple_vm::get(state.path(), "linux")
+                .unwrap()
+                .unwrap()
+                .owner,
+            vm.owner
+        );
+    }
+
+    #[test]
+    fn delete_leaves_foreign_owned_temp_root_untouched() {
+        let state1 = tempfile::tempdir().unwrap();
+        let state2 = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        let w1 = create_in(state1.path(), "A", work.path(), || Ok(home_path.clone())).unwrap();
+        let root1 = w1.temp_root.clone().unwrap();
+        // Simulate external deletion and takeover by another registry.
+        std::fs::remove_dir_all(&root1).unwrap();
+        let w2 = create_in(state2.path(), "B", work.path(), || Ok(home_path.clone())).unwrap();
+        assert_eq!(w2.ip, w1.ip);
+        let foreign_file = root1.join("tmp/foreign.txt");
+        std::fs::write(&foreign_file, b"owned-by-state2").unwrap();
+
+        delete(state1.path(), "A", true).unwrap();
+        assert!(get(state1.path(), "A").is_err());
+        assert!(
+            foreign_file.exists(),
+            "delete must not touch a temp root owned by another registry"
+        );
+    }
+
+    #[test]
+    fn delete_retires_ip_across_registries_sharing_home() {
+        let state1 = tempfile::tempdir().unwrap();
+        let state2 = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        let a = create_in(state1.path(), "A", work.path(), || Ok(home_path.clone())).unwrap();
+        let root1 = a.temp_root.clone().unwrap();
+        assert!(root1.exists());
+
+        delete(state1.path(), "A", false).unwrap();
+        assert!(!root1.exists(), "owned temp root was not removed");
+        assert!(
+            home_path
+                .join(".world/tmp/retired")
+                .join(a.ip.to_string())
+                .exists(),
+            "deleted IP must be recorded in shared HOME retired directory"
+        );
+
+        let b = create_in(state2.path(), "B", work.path(), || Ok(home_path.clone())).unwrap();
+        assert_ne!(
+            b.ip, a.ip,
+            "second registry sharing HOME must not reuse retired IP"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_teardown_is_idempotent_when_alias_is_absent_and_show_reports_stopped() {
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        let world = create_in(state.path(), "mac", work.path(), || Ok(home_path.clone())).unwrap();
+        let shown = show(state.path(), "mac").unwrap();
+        assert_eq!(shown.world.id, "mac");
+        assert_eq!(shown.backend, "native");
+        assert_eq!(shown.execution_os, "macos");
+        assert_eq!(shown.observation.status, "stopped");
+        assert_eq!(shown.observation.alias_ready, Some(false));
+        teardown(state.path(), &world).unwrap();
+    }
+
+    #[test]
+    fn delete_repairs_mode_0000_nested_dir_and_does_not_chmod_symlink_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+        let marker = work.path().join("keep.txt");
+        std::fs::write(&marker, b"project-data").unwrap();
+
+        let world = create_in(state.path(), "nested0000", work.path(), || {
+            Ok(home_path.clone())
+        })
+        .unwrap();
+        let root = world.temp_root.clone().unwrap();
+
+        let locked_sub = root.join("tmp/locked-sub");
+        std::fs::create_dir(&locked_sub).unwrap();
+        std::fs::write(locked_sub.join("nested.txt"), b"nested").unwrap();
+        std::fs::set_permissions(&locked_sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let outside = workdir();
+        let outside_locked = outside.path().join("locked-outside");
+        std::fs::create_dir(&outside_locked).unwrap();
+        let outside_file = outside_locked.join("must-survive.txt");
+        std::fs::write(&outside_file, b"outside").unwrap();
+        std::fs::set_permissions(&outside_locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::os::unix::fs::symlink(&outside_locked, root.join("tmp/escape-link")).unwrap();
+
+        delete(state.path(), "nested0000", true).unwrap();
+        assert!(get(state.path(), "nested0000").is_err());
+        assert!(!root.exists(), "owned temp root was not removed");
+        assert!(marker.exists(), "workdir must never be modified or deleted");
+
+        let outside_mode = std::fs::symlink_metadata(&outside_locked)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            outside_mode, 0o000,
+            "symlink target outside temp root must never be chmodded"
+        );
+        std::fs::set_permissions(&outside_locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            outside_file.exists(),
+            "symlink target outside temp root must never be deleted"
+        );
+    }
+
+    #[test]
+    fn delete_handles_mode_0000_tmp_root_subdir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+        let marker = work.path().join("keep.txt");
+        std::fs::write(&marker, b"project-data").unwrap();
+
+        let world = create_in(state.path(), "tmp0000", work.path(), || {
+            Ok(home_path.clone())
+        })
+        .unwrap();
+        let root = world.temp_root.clone().unwrap();
+
+        let tmp_dir = root.join("tmp");
+        std::fs::write(tmp_dir.join("inside.txt"), b"data").unwrap();
+        std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let err = delete(state.path(), "tmp0000", false).unwrap_err();
+        assert!(err.to_string().contains("--discard-runtime-data"), "{err}");
+        assert!(get(state.path(), "tmp0000").is_ok());
+
+        delete(state.path(), "tmp0000", true).unwrap();
+        assert!(get(state.path(), "tmp0000").is_err());
+        assert!(!root.exists(), "owned temp root was not removed");
+        assert!(marker.exists(), "workdir must never be modified or deleted");
+    }
+
+    #[test]
+    fn delete_is_refused_while_lifecycle_lock_is_held() {
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        let world = create_in(state.path(), "busy", work.path(), || Ok(home_path.clone())).unwrap();
+        let root = world.temp_root.clone().unwrap();
+
+        let held = lifecycle_lock(state.path(), "busy").unwrap();
+        let err = delete(state.path(), "busy", true).unwrap_err();
+        assert!(err.to_string().contains("busy"), "{err}");
+        assert!(get(state.path(), "busy").is_ok());
+        assert!(root.exists());
+
+        drop(held);
+        delete(state.path(), "busy", true).unwrap();
+        assert!(get(state.path(), "busy").is_err());
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn setup_serialized_behind_delete_sees_removed_workspace() {
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        let world = create_in(state.path(), "race", work.path(), || Ok(home_path.clone())).unwrap();
+        let held = lifecycle_lock(state.path(), "race").unwrap();
+
+        let state_path = state.path().to_path_buf();
+        let world_for_thread = world.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            setup(&state_path, &world_for_thread)
+        });
+
+        started_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        delete_locked(state.path(), "race", true).unwrap();
+        drop(held);
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert!(err.to_string().contains("unknown workspace"), "{err}");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macho_preflight_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn build_macho64(
+        has_restrict_section: bool,
+        cd_flags: Option<u32>,
+        xml_entitlements: Option<&[u8]>,
+        der_entitlements: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut cmds = Vec::new();
+        let mut ncmds = 0u32;
+
+        if has_restrict_section {
+            // LC_SEGMENT_64 (72 bytes) + 1 section_64 (80 bytes) = 152 bytes
+            let mut seg = vec![0u8; 152];
+            seg[0..4].copy_from_slice(&0x19u32.to_le_bytes());
+            seg[4..8].copy_from_slice(&152u32.to_le_bytes());
+            seg[8..18].copy_from_slice(b"__RESTRICT");
+            seg[64..68].copy_from_slice(&1u32.to_le_bytes());
+            seg[72..82].copy_from_slice(b"__restrict");
+            cmds.extend_from_slice(&seg);
+            ncmds += 1;
+        }
+
+        let sig_blob = if let Some(flags) = cd_flags {
+            let mut blobs: Vec<(u32, Vec<u8>)> = Vec::new();
+            let mut cd = Vec::new();
+            cd.extend_from_slice(&0xfade_0c02u32.to_be_bytes());
+            cd.extend_from_slice(&16u32.to_be_bytes());
+            cd.extend_from_slice(&0x20500u32.to_be_bytes());
+            cd.extend_from_slice(&flags.to_be_bytes());
+            blobs.push((0, cd));
+
+            if let Some(xml) = xml_entitlements {
+                let mut ent = Vec::new();
+                ent.extend_from_slice(&0xfade_7171u32.to_be_bytes());
+                ent.extend_from_slice(&((8 + xml.len()) as u32).to_be_bytes());
+                ent.extend_from_slice(xml);
+                blobs.push((5, ent));
+            }
+            if let Some(der) = der_entitlements {
+                let mut ent = Vec::new();
+                ent.extend_from_slice(&0xfade_7172u32.to_be_bytes());
+                ent.extend_from_slice(&((8 + der.len()) as u32).to_be_bytes());
+                ent.extend_from_slice(der);
+                blobs.push((7, ent));
+            }
+
+            let header_len = 12 + blobs.len() * 8;
+            let total_len: usize = header_len + blobs.iter().map(|(_, b)| b.len()).sum::<usize>();
+            let mut sb = Vec::with_capacity(total_len);
+            sb.extend_from_slice(&0xfade_0cc0u32.to_be_bytes());
+            sb.extend_from_slice(&(total_len as u32).to_be_bytes());
+            sb.extend_from_slice(&(blobs.len() as u32).to_be_bytes());
+            let mut off = header_len;
+            for (slot, b) in &blobs {
+                sb.extend_from_slice(&slot.to_be_bytes());
+                sb.extend_from_slice(&(off as u32).to_be_bytes());
+                off += b.len();
+            }
+            for (_, b) in blobs {
+                sb.extend_from_slice(&b);
+            }
+            Some(sb)
+        } else {
+            None
+        };
+
+        let sig_cmd_size = if sig_blob.is_some() { 16 } else { 0 };
+        let sig_offset = 32 + cmds.len() + sig_cmd_size;
+        if let Some(ref sb) = sig_blob {
+            let mut lc = [0u8; 16];
+            lc[0..4].copy_from_slice(&0x1du32.to_le_bytes());
+            lc[4..8].copy_from_slice(&16u32.to_le_bytes());
+            lc[8..12].copy_from_slice(&(sig_offset as u32).to_le_bytes());
+            lc[12..16].copy_from_slice(&(sb.len() as u32).to_le_bytes());
+            cmds.extend_from_slice(&lc);
+            ncmds += 1;
+        }
+
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&0xfeed_facfu32.to_le_bytes());
+        bin.extend_from_slice(&0x0100_000cu32.to_le_bytes());
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        bin.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        bin.extend_from_slice(&ncmds.to_le_bytes());
+        bin.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        bin.extend_from_slice(&0u32.to_le_bytes());
+        bin.extend_from_slice(&cmds);
+        if let Some(sb) = sig_blob {
+            bin.extend_from_slice(&sb);
+        }
+        bin
+    }
+
+    #[test]
+    fn unsigned_and_adhoc_binaries_are_allowed() {
+        let unsigned = build_macho64(false, None, None, None);
+        check_macho_reader(&mut Cursor::new(unsigned), Path::new("unsigned")).unwrap();
+
+        let adhoc = build_macho64(false, Some(0x2), None, None);
+        check_macho_reader(&mut Cursor::new(adhoc), Path::new("adhoc")).unwrap();
+    }
+
+    #[test]
+    fn hardened_runtime_without_dyld_entitlement_is_rejected() {
+        let plist = br#"<plist><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>"#;
+        let bin = build_macho64(false, Some(0x10000), Some(plist), None);
+        let err = check_macho_reader(&mut Cursor::new(bin), Path::new("claude")).unwrap_err();
+        assert!(err.to_string().contains("Hardened Runtime"), "{err}");
+
+        let false_plist = br#"<plist><dict><key>com.apple.security.cs.allow-dyld-environment-variables</key><false/></dict></plist>"#;
+        let bin_false = build_macho64(false, Some(0x10000), Some(false_plist), None);
+        assert!(check_macho_reader(&mut Cursor::new(bin_false), Path::new("false")).is_err());
+
+        let commented = br#"<plist><dict><!-- <key>com.apple.security.cs.allow-dyld-environment-variables</key><true/> --></dict></plist>"#;
+        let bin_comment = build_macho64(false, Some(0x10000), Some(commented), None);
+        assert!(check_macho_reader(&mut Cursor::new(bin_comment), Path::new("comment")).is_err());
+    }
+
+    #[test]
+    fn hardened_runtime_with_dyld_entitlement_xml_or_der_is_allowed() {
+        let plist = br#"<plist><dict><key>com.apple.security.cs.allow-dyld-environment-variables</key><true/></dict></plist>"#;
+        let bin = build_macho64(false, Some(0x10000), Some(plist), None);
+        check_macho_reader(&mut Cursor::new(bin), Path::new("opencode")).unwrap();
+
+        let key = b"com.apple.security.cs.allow-dyld-environment-variables";
+        let mut der = vec![0x0c, key.len() as u8];
+        der.extend_from_slice(key);
+        der.extend_from_slice(&[0x01, 0x01, 0xff]);
+        let bin_der = build_macho64(false, Some(0x10000), None, Some(&der));
+        check_macho_reader(&mut Cursor::new(bin_der), Path::new("der-entitled")).unwrap();
+    }
+
+    #[test]
+    fn cs_restrict_and_restrict_section_are_rejected() {
+        let cs_restrict = build_macho64(false, Some(0x0800), None, None);
+        let err =
+            check_macho_reader(&mut Cursor::new(cs_restrict), Path::new("restricted")).unwrap_err();
+        assert!(err.to_string().contains("CS_RESTRICT"), "{err}");
+
+        let sect_restrict = build_macho64(true, None, None, None);
+        let err =
+            check_macho_reader(&mut Cursor::new(sect_restrict), Path::new("sect")).unwrap_err();
+        assert!(err.to_string().contains("__RESTRICT,__restrict"), "{err}");
+    }
+
+    #[test]
+    fn fat_binary_checks_host_slice() {
+        let good = build_macho64(false, Some(0x2), None, None);
+        let bad = build_macho64(false, Some(0x10000), None, None);
+        let host_cpu: u32 = if cfg!(target_arch = "aarch64") {
+            0x0100_000c
+        } else {
+            0x0100_0007
+        };
+        let other_cpu: u32 = if cfg!(target_arch = "aarch64") {
+            0x0100_0007
+        } else {
+            0x0100_000c
+        };
+        let off1 = 8 + 2 * 20;
+        let off2 = off1 + good.len();
+        let mut fat = Vec::new();
+        fat.extend_from_slice(&0xcafe_babeu32.to_be_bytes());
+        fat.extend_from_slice(&2u32.to_be_bytes());
+        // other_cpu = good, host_cpu = bad -> must reject
+        fat.extend_from_slice(&other_cpu.to_be_bytes());
+        fat.extend_from_slice(&0u32.to_be_bytes());
+        fat.extend_from_slice(&(off1 as u32).to_be_bytes());
+        fat.extend_from_slice(&(good.len() as u32).to_be_bytes());
+        fat.extend_from_slice(&14u32.to_be_bytes());
+
+        fat.extend_from_slice(&host_cpu.to_be_bytes());
+        fat.extend_from_slice(&0u32.to_be_bytes());
+        fat.extend_from_slice(&(off2 as u32).to_be_bytes());
+        fat.extend_from_slice(&(bad.len() as u32).to_be_bytes());
+        fat.extend_from_slice(&14u32.to_be_bytes());
+
+        fat.extend_from_slice(&good);
+        fat.extend_from_slice(&bad);
+
+        assert!(check_macho_reader(&mut Cursor::new(fat), Path::new("fat-bad")).is_err());
+    }
+
+    #[test]
+    fn real_codesigned_hardened_runtime_binaries_match_dyld_entitlement_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("probe-bin");
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+
+        // Current cargo test binary is ad-hoc signed without Hardened Runtime.
+        check_executable_injectable(&copy).unwrap();
+
+        // Re-sign with Hardened Runtime and no DYLD entitlement: must be rejected.
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--options", "runtime", "-s", "-"])
+            .arg(&copy)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "codesign runtime failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        let err = check_executable_injectable(&copy).unwrap_err();
+        assert!(err.to_string().contains("Hardened Runtime"), "{err}");
+
+        // Re-sign with Hardened Runtime + allow-dyld-environment-variables: must be allowed.
+        let ent = dir.path().join("ent.plist");
+        std::fs::write(
+            &ent,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.cs.allow-dyld-environment-variables</key><true/>
+</dict></plist>
+"#,
+        )
+        .unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--options", "runtime", "--entitlements"])
+            .arg(&ent)
+            .args(["-s", "-"])
+            .arg(&copy)
+            .output()
+            .unwrap();
+        assert!(
+            status.status.success(),
+            "codesign runtime+entitlements failed: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        check_executable_injectable(&copy).unwrap();
     }
 }

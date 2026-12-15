@@ -71,12 +71,12 @@ world service unpublish dev web --name browser
 
 ## 已实现的生命周期管理
 
-- `workspace list` 返回所有本地登记；原生记录标为 `unobserved`，不凭 loopback 地址推断进程存活。VM 的本地配置始终保留在查询结果中，provider/版本/归属校验失败返回 `unknown` 与 `observation_error`。
+- `workspace list` 返回所有本地登记；原生记录在 macOS 上报告 `alias_ready` 与 `ready`/`stopped`（仅反映 loopback alias 是否配置，不推断进程存活），在 Linux 上报告 namespace holder 存活状态。VM 的本地配置始终保留在查询结果中，provider/版本/归属校验失败返回 `unknown` 与 `observation_error`。
 - `workspace show` 的 VM 状态区分 `created`（尚未创建实例）、`ready`（实例运行，且 guest boot ID 与最近一次 setup 的记录一致）、`unverified`（实例存在，但本地阶段、guest boot ID 或 provider 状态尚未确认）、`stopped`、`missing`（此前已尝试创建/运行、现在确认不存在）和 `deleting`。forkfs workspace 也会在查询时检查挂载，失败时报告 `storage_unavailable`。exec 每次启动前重新验证。`lifecycle.phase` 返回最后持久化的操作阶段，`observed_at_unix` 是本次观测时间，generation 在每次尝试启动前递增。若 provider 已在 World 外重启 VM，setup 验证并登记新 boot ID 时递增；同一次启动上的幂等 setup 保持原代际。旧记录缺少 boot ID 时需先执行 setup。
 - 阶段记录按 instance owner 单独原子持久化，包含 created/provisioning/starting/ready/stopping/stopped/deleting。中断操作保留阶段用于后续检查；缺日志的旧记录视为 legacy，存在的实例可通过 setup 重新验证，缺失的实例不会被默认为从未创建。
 - setup 发现旧运行时缺失或首次创建是否成功无法确认时拒绝隐式新建。只有 `--recreate-missing` 显式允许在确认实例不存在时创建空运行时；存在的实例始终复用，不能用该选项覆盖。VM 可写层文件随原实例丢失。已绑定 forkfs 的 workspace 会重新挂载原分支。
 - teardown 保留注册和数据，不触发 WorldFS discard。活跃 exec/import 与其锁互斥，返回 busy，调用者应先取消执行。provider 不可用时不改写已知阶段；停止结果未知时保留 stopping，重试前重新观测。
-- `workspace delete <name>` 要求没有活跃执行、provider 可查询，实例已 stopped/created，owner/image 匹配且 mounts 为空。有实例时必须指定 `--discard-runtime-data`，明确授权永久删除其可写层；尚未创建或确认丢失的实例可仅删除登记。原生 Workspace 暂不支持 delete。
+- `workspace delete <name>` 支持已停机的原生 Workspace 与 Linux VM。原生 Workspace 要求先 `teardown`（无活跃 alias 或 holder），清理归属匹配的私有 `/tmp`（非空需 `--discard-runtime-data`），将地址记入 `retired-ips.json` 与共享的 `~/.world/tmp/retired/` 防止同一注册表或共享 `HOME` 的其他注册表复用，绝不修改或删除 `workdir`。Linux VM 要求没有活跃执行、provider 可查询，实例已 stopped/created，owner/image 匹配且 mounts 为空；有实例时必须指定 `--discard-runtime-data`，明确授权永久删除其可写层；尚未创建或确认丢失的实例可仅删除登记。
 - 删除先落盘 deleting，再删除 provider 实例，确认不存在后原子移除登记；任何 provider 错误保留登记，重复 delete 可完成收尾。deleting 阶段拒绝 setup/exec/import/同名 create。小型 journal/锁文件保留为 tombstone，避免旧句柄复活。所有操作取得锁后重新检查登记 owner，防止删除后同名重建的竞争。
 
 带 provider 挂载的实例拒绝删除。forkfs workspace 删除前需结束挂载 worker，分支保留在仓库中。尚未实现公共 Execution 查询/日志恢复、完整操作错误日志、跨 provider 恢复或自动 setup。
