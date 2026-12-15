@@ -2079,6 +2079,40 @@ while True:
             exec_res = run(WORLD, "exec", "A", "--state-dir", self.state, "--", f"/var/tmp/{ws_var_name}")
             self.assertEqual((exec_res.returncode, exec_res.stdout), (0, "WS_VAR_TMP_OK\n"), exec_res.stderr)
 
+        fake_busybox = self.root / "fake-busybox"
+        fake_busybox.write_text(
+            "#!/bin/sh\n"
+            'if [ "$(basename "$0")" != "sh" ]; then\n'
+            '  echo "unexpected applet: $0" >&2\n'
+            "  exit 99\n"
+            "fi\n"
+            'if [ "$1" = "-c" ]; then\n'
+            "  shift\n"
+            '  exec /bin/sh -c "$1"\n'
+            "fi\n"
+            "exit 98\n"
+        )
+        fake_busybox.chmod(0o755)
+        applet_sh = self.root / "sh"
+        applet_sh.symlink_to(fake_busybox)
+        busybox_wrap = self.root / "linux-busybox-wrap-A"
+        gen = run(
+            WORLD,
+            "workspace",
+            "--state-dir",
+            self.state,
+            "wrapper",
+            "A",
+            "--shell",
+            applet_sh,
+            "--output",
+            busybox_wrap,
+        )
+        self.assertEqual(gen.returncode, 0, gen.stderr)
+        self.assertEqual(json.loads(gen.stdout)["shell"], str(applet_sh))
+        res = run(busybox_wrap, "echo BUSYBOX_APPLET_OK")
+        self.assertEqual((res.returncode, res.stdout), (0, "BUSYBOX_APPLET_OK\n"), res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

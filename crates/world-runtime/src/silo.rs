@@ -1625,12 +1625,12 @@ fn resolve_path_in_mounts(path: &Path, mounts: &[(PathBuf, PathBuf)]) -> std::io
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn resolve_executable_in_mounts(
+fn resolve_executable_in_mounts_with_invocation(
     name: &std::ffi::OsStr,
     workdir: &Path,
     mounts: &[(PathBuf, PathBuf)],
     path_var: &std::ffi::OsStr,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, PathBuf)> {
     let abs_workdir = workdir
         .canonicalize()
         .unwrap_or_else(|_| workdir.to_path_buf());
@@ -1645,7 +1645,7 @@ fn resolve_executable_in_mounts(
             Err(_) => bail!("executable not found"),
         };
         ensure!(executable_file(&resolved), "executable not found");
-        return Ok(resolved);
+        return Ok((candidate, resolved));
     }
     if !path_var.is_empty() {
         for entry in std::env::split_paths(path_var) {
@@ -1653,11 +1653,22 @@ fn resolve_executable_in_mounts(
             if let Ok(resolved) = resolve_path_in_mounts(&candidate, mounts)
                 && executable_file(&resolved)
             {
-                return Ok(resolved);
+                return Ok((candidate, resolved));
             }
         }
     }
     bail!("executable not found in PATH")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_executable_in_mounts(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    mounts: &[(PathBuf, PathBuf)],
+    path_var: &std::ffi::OsStr,
+) -> Result<PathBuf> {
+    resolve_executable_in_mounts_with_invocation(name, workdir, mounts, path_var)
+        .map(|(_, resolved)| resolved)
 }
 
 #[cfg(target_os = "linux")]
@@ -1688,11 +1699,23 @@ fn resolve_linux_executable_path_with_path(
     resolve_executable_in_mounts(name, workdir, &mounts, path_var)
 }
 
-fn resolve_host_executable_path(
+#[cfg(target_os = "linux")]
+fn resolve_linux_shell_invocation_with_path(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    temp: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<PathBuf> {
+    let mounts = linux_temp_mounts(temp)?;
+    resolve_executable_in_mounts_with_invocation(name, workdir, &mounts, path_var)
+        .map(|(invocation, _)| invocation)
+}
+
+fn resolve_host_executable_with_invocation(
     name: &std::ffi::OsStr,
     workdir: &Path,
     path_var: &std::ffi::OsStr,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, PathBuf)> {
     let path = Path::new(name);
     let candidate = if path.components().count() > 1 || path.is_absolute() {
         let joined = workdir.join(path);
@@ -1709,7 +1732,16 @@ fn resolve_host_executable_path(
         }
         found.context("executable not found in PATH")?
     };
-    Ok(candidate.canonicalize()?)
+    let canonical = candidate.canonicalize()?;
+    Ok((candidate, canonical))
+}
+
+fn resolve_host_executable_path(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<PathBuf> {
+    resolve_host_executable_with_invocation(name, workdir, path_var).map(|(_, canonical)| canonical)
 }
 
 /// Escape a string as a single POSIX shell word using single quotes.
@@ -1810,17 +1842,17 @@ fn write_wrapper_with_exe(
     let (world, temp) = owned_temp_root(state, &world)?;
     let dir = exec_workdir(&world)?;
     #[cfg(target_os = "macos")]
-    let resolved_shell = resolve_executable(shell.as_os_str(), &dir, &temp)?;
+    let resolved_shell = resolve_shell_for_wrapper(shell, &dir, &temp)?;
     #[cfg(target_os = "linux")]
     let resolved_shell = {
         let path_var = std::env::var_os("PATH").unwrap_or_default();
-        resolve_linux_executable_path_with_path(shell.as_os_str(), &dir, &temp, &path_var)?
+        resolve_linux_shell_invocation_with_path(shell.as_os_str(), &dir, &temp, &path_var)?
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let resolved_shell = {
         let _ = temp;
         let path_var = std::env::var_os("PATH").unwrap_or_default();
-        resolve_host_executable_path(shell.as_os_str(), &dir, &path_var)?
+        resolve_host_executable_with_invocation(shell.as_os_str(), &dir, &path_var)?.0
     };
 
     let state_abs = state
@@ -3801,31 +3833,50 @@ fn resolve_executable(name: &std::ffi::OsStr, workdir: &Path, temp: &Path) -> Re
 }
 
 #[cfg(target_os = "macos")]
+fn resolve_executable_path_with_invocation(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    temp: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<(PathBuf, PathBuf)> {
+    let path = Path::new(name);
+    if path.components().count() > 1 || path.is_absolute() {
+        let invocation = workdir.join(path);
+        let canonical = map_candidate(temp, &invocation)?
+            .context("executable not found")?
+            .canonicalize()?;
+        return Ok((invocation, canonical));
+    }
+    for entry in std::env::split_paths(path_var) {
+        let candidate = workdir.join(entry).join(name);
+        let Some(mapped) = map_candidate(temp, &candidate)? else {
+            continue;
+        };
+        if executable_file(&mapped) {
+            return Ok((candidate, mapped.canonicalize()?));
+        }
+    }
+    bail!("executable not found in PATH")
+}
+
+#[cfg(target_os = "macos")]
 fn resolve_executable_path_with_path(
     name: &std::ffi::OsStr,
     workdir: &Path,
     temp: &Path,
     path_var: &std::ffi::OsStr,
 ) -> Result<PathBuf> {
-    let path = Path::new(name);
-    let path = if path.components().count() > 1 || path.is_absolute() {
-        map_candidate(temp, &workdir.join(path))?.context("executable not found")?
-    } else {
-        let mut found = None;
-        for entry in std::env::split_paths(path_var) {
-            let candidate = workdir.join(entry).join(name);
-            let Some(mapped) = map_candidate(temp, &candidate)? else {
-                continue;
-            };
-            if executable_file(&mapped) {
-                found = Some(mapped);
-                break;
-            }
-        }
-        found.context("executable not found in PATH")?
-    }
-    .canonicalize()?;
-    Ok(path)
+    resolve_executable_path_with_invocation(name, workdir, temp, path_var)
+        .map(|(_, canonical)| canonical)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_shell_for_wrapper(shell: &Path, workdir: &Path, temp: &Path) -> Result<PathBuf> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let (invocation, canonical) =
+        resolve_executable_path_with_invocation(shell.as_os_str(), workdir, temp, &path_var)?;
+    validate_macos_executable(&canonical)?;
+    Ok(invocation)
 }
 
 #[cfg(target_os = "macos")]
@@ -5482,6 +5533,88 @@ mod native_lifecycle_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn write_wrapper_preserves_shell_symlink_invocation_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+        create_in(state.path(), "dev", work.path(), || Ok(home_path.clone())).unwrap();
+
+        let sh_dir = workdir();
+        let sh_dir_path = sh_dir.path().canonicalize().unwrap();
+        let current_exe = std::env::current_exe().unwrap();
+        let current_exe_canon = current_exe.canonicalize().unwrap();
+        let sh_link = sh_dir_path.join("sh");
+        symlink(&current_exe, &sh_link).unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_file = out_dir.path().join("world-dev-prefix");
+        let fake_world = work.path().join("world");
+        std::fs::write(&fake_world, b"").unwrap();
+
+        let spec = write_wrapper_with_exe(
+            state.path(),
+            "dev",
+            &fake_world,
+            &sh_link,
+            "-c",
+            "5m",
+            &out_file,
+            false,
+        )
+        .unwrap();
+        assert_eq!(spec.shell, sh_link);
+        let content = std::fs::read_to_string(&out_file).unwrap();
+        let expected_arg = format!(
+            "--shell={}",
+            posix_single_quote(sh_link.to_str().unwrap()).unwrap()
+        );
+        assert!(content.contains(&expected_arg), "{content}");
+        if sh_link != current_exe_canon {
+            assert!(
+                !content.contains(current_exe_canon.to_str().unwrap()),
+                "{content}"
+            );
+        }
+
+        // Also verify resolve_executable_in_mounts_with_invocation preserves symlink invocation
+        // name while returning the canonical target path for both explicit and PATH lookups.
+        let mount_base = workdir();
+        let base = mount_base.path().canonicalize().unwrap();
+        let host_tmp = base.join("host/tmp");
+        let ws_tmp = base.join("ws/tmp");
+        std::fs::create_dir_all(&host_tmp).unwrap();
+        std::fs::create_dir_all(&ws_tmp).unwrap();
+        let busybox = ws_tmp.join("busybox");
+        std::fs::write(&busybox, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&busybox, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&busybox, ws_tmp.join("sh")).unwrap();
+        let mounts = vec![(host_tmp.clone(), ws_tmp.clone())];
+
+        let (explicit_inv, explicit_res) = resolve_executable_in_mounts_with_invocation(
+            host_tmp.join("sh").as_os_str(),
+            work.path(),
+            &mounts,
+            OsStr::new(""),
+        )
+        .unwrap();
+        assert_eq!(explicit_inv, host_tmp.join("sh"));
+        assert_eq!(explicit_res, busybox);
+
+        let (path_inv, path_res) = resolve_executable_in_mounts_with_invocation(
+            OsStr::new("sh"),
+            work.path(),
+            &mounts,
+            host_tmp.as_os_str(),
+        )
+        .unwrap();
+        assert_eq!(path_inv, host_tmp.join("sh"));
+        assert_eq!(path_res, busybox);
     }
 }
 
