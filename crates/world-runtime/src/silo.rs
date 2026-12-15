@@ -8,14 +8,14 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{CString, OsString},
     fs::{File, OpenOptions},
     io::Write,
     net::{Ipv4Addr, SocketAddrV4, TcpListener},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 #[cfg(target_os = "macos")]
@@ -1487,7 +1487,32 @@ fn check_target_executable(
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = workspace_id;
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let resolved = match temp {
+            Some(temp) => resolve_linux_executable_path_with_path(exe, workdir, temp, &path_var),
+            None => resolve_host_executable_path(exe, workdir, &path_var),
+        };
+        match resolved {
+            Ok(resolved) => ExecutableCheck {
+                ok: true,
+                input,
+                resolved: Some(resolved),
+                error: None,
+                hint: None,
+            },
+            Err(err) => ExecutableCheck {
+                ok: false,
+                input,
+                resolved: None,
+                error: Some(format!("{err:#}")),
+                hint: None,
+            },
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (temp, workspace_id);
         let path_var = std::env::var_os("PATH").unwrap_or_default();
@@ -1508,6 +1533,159 @@ fn check_target_executable(
             },
         }
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn translate_in_mounts(virtual_path: &Path, mounts: &[(PathBuf, PathBuf)]) -> PathBuf {
+    for (mp, target) in mounts {
+        if let Ok(rest) = virtual_path.strip_prefix(mp) {
+            return if rest.as_os_str().is_empty() {
+                target.clone()
+            } else {
+                target.join(rest)
+            };
+        }
+    }
+    virtual_path.to_path_buf()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_mount_point(virtual_path: &Path, mounts: &[(PathBuf, PathBuf)]) -> bool {
+    mounts.iter().any(|(mp, _)| mp == virtual_path)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_path_in_mounts(path: &Path, mounts: &[(PathBuf, PathBuf)]) -> std::io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    if path.as_os_str().as_bytes().ends_with(b"/") {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    let mut queue: VecDeque<OsString> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name.to_os_string()),
+            Component::ParentDir => Some(OsString::from("..")),
+            Component::CurDir => Some(OsString::from(".")),
+            Component::RootDir | Component::Prefix(_) => None,
+        })
+        .collect();
+    let mut resolved = PathBuf::from("/");
+    let mut symlinks_followed = 0usize;
+    while let Some(part) = queue.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next_virtual = resolved.join(&part);
+        let physical = translate_in_mounts(&next_virtual, mounts);
+        let meta = std::fs::symlink_metadata(&physical)?;
+        if is_mount_point(&next_virtual, mounts) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            resolved = next_virtual;
+        } else if meta.file_type().is_symlink() {
+            symlinks_followed += 1;
+            if symlinks_followed > 40 {
+                return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let target = std::fs::read_link(&physical)?;
+            if target.as_os_str().as_bytes().ends_with(b"/") && queue.is_empty() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            if target.is_absolute() {
+                resolved = PathBuf::from("/");
+            }
+            let target_parts: Vec<OsString> = target
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(name) => Some(name.to_os_string()),
+                    Component::ParentDir => Some(OsString::from("..")),
+                    Component::CurDir => Some(OsString::from(".")),
+                    Component::RootDir | Component::Prefix(_) => None,
+                })
+                .collect();
+            for part in target_parts.into_iter().rev() {
+                queue.push_front(part);
+            }
+        } else {
+            if !queue.is_empty() && !meta.is_dir() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            resolved = next_virtual;
+        }
+    }
+    let final_physical = translate_in_mounts(&resolved, mounts);
+    final_physical.canonicalize()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_executable_in_mounts(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    mounts: &[(PathBuf, PathBuf)],
+    path_var: &std::ffi::OsStr,
+) -> Result<PathBuf> {
+    let abs_workdir = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    let path = Path::new(name);
+    if path.components().count() > 1 || path.is_absolute() {
+        let candidate = abs_workdir.join(path);
+        let resolved = match resolve_path_in_mounts(&candidate, mounts) {
+            Ok(resolved) => resolved,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(err).context("resolve executable");
+            }
+            Err(_) => bail!("executable not found"),
+        };
+        ensure!(executable_file(&resolved), "executable not found");
+        return Ok(resolved);
+    }
+    if !path_var.is_empty() {
+        for entry in std::env::split_paths(path_var) {
+            let candidate = abs_workdir.join(entry).join(name);
+            if let Ok(resolved) = resolve_path_in_mounts(&candidate, mounts)
+                && executable_file(&resolved)
+            {
+                return Ok(resolved);
+            }
+        }
+    }
+    bail!("executable not found in PATH")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_temp_mounts(temp: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let tmp_real = Path::new("/tmp")
+        .canonicalize()
+        .context("resolve host /tmp")?;
+    let mut mounts = vec![(tmp_real.clone(), temp.join("tmp"))];
+    match crate::linux::var_tmp_placement(Path::new("/var/tmp"), Path::new("/tmp"))? {
+        crate::linux::VarTmp::Absent | crate::linux::VarTmp::SameAsTmp => {}
+        crate::linux::VarTmp::Outside(target) => mounts.push((target, temp.join("var/tmp"))),
+        crate::linux::VarTmp::InsideTmp(rest) => {
+            mounts.push((tmp_real.join(rest), temp.join("var/tmp")));
+        }
+    }
+    mounts.sort_by_key(|a| std::cmp::Reverse(a.0.as_os_str().len()));
+    Ok(mounts)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_executable_path_with_path(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    temp: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<PathBuf> {
+    let mounts = linux_temp_mounts(temp)?;
+    resolve_executable_in_mounts(name, workdir, &mounts, path_var)
 }
 
 fn resolve_host_executable_path(
@@ -1633,7 +1811,12 @@ fn write_wrapper_with_exe(
     let dir = exec_workdir(&world)?;
     #[cfg(target_os = "macos")]
     let resolved_shell = resolve_executable(shell.as_os_str(), &dir, &temp)?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let resolved_shell = {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        resolve_linux_executable_path_with_path(shell.as_os_str(), &dir, &temp, &path_var)?
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let resolved_shell = {
         let _ = temp;
         let path_var = std::env::var_os("PATH").unwrap_or_default();
@@ -4980,6 +5163,325 @@ mod native_lifecycle_tests {
         .unwrap_err();
         assert!(link_err.to_string().contains("symlink"), "{link_err}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn resolve_executable_in_mounts_respects_private_temp_and_symlink_semantics() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let write_with_mode = |path: &Path, mode: u32| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        let root = workdir();
+        let base = root.path().canonicalize().unwrap();
+        let host_root = base.join("host_root");
+        let host_tmp = host_root.join("tmp");
+        let host_var_tmp = host_root.join("var/tmp");
+        let work = base.join("work");
+        let ws_temp = base.join("ws_temp");
+        let ws_tmp = ws_temp.join("tmp");
+        let ws_var_tmp = ws_temp.join("var/tmp");
+        for dir in [&host_tmp, &host_var_tmp, &work, &ws_tmp, &ws_var_tmp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let mut mounts = vec![
+            (host_var_tmp.clone(), ws_var_tmp.clone()),
+            (host_tmp.clone(), ws_tmp.clone()),
+        ];
+        mounts.sort_by_key(|a| std::cmp::Reverse(a.0.as_os_str().len()));
+
+        // Host-only /tmp/tool rejected (explicit + PATH).
+        write_with_mode(&host_tmp.join("host-only"), 0o755);
+        assert!(
+            resolve_executable_in_mounts(
+                host_tmp.join("host-only").as_os_str(),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("host-only"),
+                &work,
+                &mounts,
+                host_tmp.as_os_str(),
+            )
+            .is_err()
+        );
+
+        // Workspace-private /tmp/tool accepted and resolved to workspace temp path (explicit + PATH).
+        let ws_tool = ws_tmp.join("ws-only");
+        write_with_mode(&ws_tool, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                host_tmp.join("ws-only").as_os_str(),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .unwrap(),
+            ws_tool
+        );
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("ws-only"),
+                &work,
+                &mounts,
+                host_tmp.as_os_str(),
+            )
+            .unwrap(),
+            ws_tool
+        );
+
+        // Shadowed name resolves to workspace copy.
+        write_with_mode(&host_tmp.join("shared"), 0o755);
+        let ws_shared = ws_tmp.join("shared");
+        write_with_mode(&ws_shared, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                host_tmp.join("shared").as_os_str(),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .unwrap(),
+            ws_shared
+        );
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("shared"),
+                &work,
+                &mounts,
+                host_tmp.as_os_str(),
+            )
+            .unwrap(),
+            ws_shared
+        );
+
+        // /var/tmp host-only rejected and workspace-private accepted (explicit + PATH).
+        write_with_mode(&host_var_tmp.join("vt-host"), 0o755);
+        assert!(
+            resolve_executable_in_mounts(
+                host_var_tmp.join("vt-host").as_os_str(),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("vt-host"),
+                &work,
+                &mounts,
+                host_var_tmp.as_os_str(),
+            )
+            .is_err()
+        );
+        let ws_vt_tool = ws_var_tmp.join("vt-ws");
+        write_with_mode(&ws_vt_tool, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                host_var_tmp.join("vt-ws").as_os_str(),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .unwrap(),
+            ws_vt_tool
+        );
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("vt-ws"),
+                &work,
+                &mounts,
+                host_var_tmp.as_os_str(),
+            )
+            .unwrap(),
+            ws_vt_tool
+        );
+
+        // InsideTmp mount point (/var/tmp symlink -> <host_tmp>/vt mounted to ws_temp/var/tmp).
+        let in_base = base.join("inside_tmp_case");
+        let in_host_tmp = in_base.join("host_root/tmp");
+        let in_host_vt = in_host_tmp.join("vt");
+        let in_host_var = in_base.join("host_root/var");
+        let in_host_var_tmp = in_host_var.join("tmp");
+        let in_ws_temp = in_base.join("ws_temp");
+        let in_ws_tmp = in_ws_temp.join("tmp");
+        let in_ws_var_tmp = in_ws_temp.join("var/tmp");
+        for dir in [&in_host_vt, &in_host_var, &in_ws_tmp, &in_ws_var_tmp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&in_host_vt, &in_host_var_tmp).unwrap();
+        let mut in_mounts = vec![
+            (in_host_vt.clone(), in_ws_var_tmp.clone()),
+            (in_host_tmp.clone(), in_ws_tmp.clone()),
+        ];
+        in_mounts.sort_by_key(|a| std::cmp::Reverse(a.0.as_os_str().len()));
+
+        write_with_mode(&in_host_vt.join("vt-host-only"), 0o755);
+        assert!(
+            resolve_executable_in_mounts(
+                in_host_var_tmp.join("vt-host-only").as_os_str(),
+                &work,
+                &in_mounts,
+                OsStr::new(""),
+            )
+            .is_err()
+        );
+        let in_ws_vt_tool = in_ws_var_tmp.join("vt-ws-tool");
+        write_with_mode(&in_ws_vt_tool, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                in_host_var_tmp.join("vt-ws-tool").as_os_str(),
+                &work,
+                &in_mounts,
+                OsStr::new(""),
+            )
+            .unwrap(),
+            in_ws_vt_tool
+        );
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("vt-ws-tool"),
+                &work,
+                &in_mounts,
+                in_host_var_tmp.as_os_str(),
+            )
+            .unwrap(),
+            in_ws_vt_tool
+        );
+
+        // Symlink inside workdir pointing into <host_tmp> resolves inside ws_temp/tmp.
+        symlink(host_tmp.join("ws-only"), work.join("link-to-ws")).unwrap();
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("./link-to-ws"),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .unwrap(),
+            ws_tool
+        );
+        write_with_mode(&ws_tmp.join("sub/nested"), 0o755);
+        symlink(host_tmp.join("sub"), work.join("link-dir")).unwrap();
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("link-dir/nested"),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .unwrap(),
+            ws_tmp.join("sub/nested")
+        );
+        symlink(host_tmp.join("host-only"), work.join("link-to-host")).unwrap();
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("./link-to-host"),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .is_err()
+        );
+
+        // Symlink inside ws_temp/tmp escaping via `..` lands in virtual parent of <host_tmp>
+        // (host_root), not ws_temp.
+        write_with_mode(&ws_temp.join("secret-in-ws-temp"), 0o755);
+        symlink("../secret-in-ws-temp", ws_tmp.join("escape-secret")).unwrap();
+        assert!(
+            resolve_executable_in_mounts(
+                host_tmp.join("escape-secret").as_os_str(),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .is_err()
+        );
+        let host_parent_tool = host_root.join("parent-tool");
+        write_with_mode(&host_parent_tool, 0o755);
+        symlink("../parent-tool", ws_tmp.join("escape-parent")).unwrap();
+        assert_eq!(
+            resolve_executable_in_mounts(
+                host_tmp.join("escape-parent").as_os_str(),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .unwrap(),
+            host_parent_tool
+        );
+
+        // Symlink loop returns an error (ELOOP).
+        symlink("loop-b", ws_tmp.join("loop-a")).unwrap();
+        symlink("loop-a", ws_tmp.join("loop-b")).unwrap();
+        let loop_err = resolve_executable_in_mounts(
+            host_tmp.join("loop-a").as_os_str(),
+            &work,
+            &mounts,
+            OsStr::new(""),
+        )
+        .unwrap_err();
+        assert!(
+            loop_err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.raw_os_error() == Some(libc::ELOOP))
+            }),
+            "expected ELOOP, got {loop_err:#}"
+        );
+
+        // Non-executable file rejected (explicit + PATH), along with trailing slash and directory.
+        write_with_mode(&ws_tmp.join("non-exec"), 0o644);
+        assert!(
+            resolve_executable_in_mounts(
+                host_tmp.join("non-exec").as_os_str(),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("non-exec"),
+                &work,
+                &mounts,
+                host_tmp.as_os_str(),
+            )
+            .is_err()
+        );
+        std::fs::create_dir_all(ws_tmp.join("a-dir")).unwrap();
+        assert!(
+            resolve_executable_in_mounts(
+                host_tmp.join("a-dir").as_os_str(),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new(&format!("{}/", host_tmp.join("ws-only").display())),
+                &work,
+                &mounts,
+                OsStr::new(""),
+            )
+            .is_err()
+        );
     }
 }
 

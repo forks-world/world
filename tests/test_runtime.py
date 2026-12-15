@@ -2022,6 +2022,63 @@ while True:
         self.assertEqual((res.returncode, res.stdout), (0, "LINUX_WRAP_OK\n"), res.stderr)
         self.assertEqual((self.temp_root("A") / "tmp/wrap-test").read_text(), "LINUX_WRAP_OK\n")
 
+        temp_a = self.temp_root("A")
+        tmp_path_env = dict(os.environ, PATH=f"/tmp:{os.environ.get('PATH', '')}")
+
+        host_name = f"wt-host-{uuid.uuid4().hex[:8]}"
+        host_tmp_exe = pathlib.Path("/tmp") / host_name
+        host_tmp_exe.write_text("#!/bin/sh\necho HOST_TMP\n")
+        host_tmp_exe.chmod(0o755)
+        self.addCleanup(host_tmp_exe.unlink, missing_ok=True)
+        for target, extra_env in [(str(host_tmp_exe), {}), (host_name, {"env": tmp_path_env})]:
+            chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", target, **extra_env)
+            self.assertEqual(chk.returncode, 1, chk.stdout + chk.stderr)
+            report = json.loads(chk.stdout)
+            self.assertIs(report["ready"], False)
+            self.assertIs(report["checks"]["executable"]["ok"], False)
+
+        ws_name = f"wt-ws-{uuid.uuid4().hex[:8]}"
+        ws_tmp_exe = temp_a / "tmp" / ws_name
+        ws_tmp_exe.write_text("#!/bin/sh\necho WS_TMP_OK\n")
+        ws_tmp_exe.chmod(0o755)
+        self.addCleanup(ws_tmp_exe.unlink, missing_ok=True)
+        for target, extra_env in [(f"/tmp/{ws_name}", {}), (ws_name, {"env": tmp_path_env})]:
+            chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", target, **extra_env)
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            report = json.loads(chk.stdout)
+            self.assertIs(report["ready"], True)
+            self.assertIs(report["checks"]["executable"]["ok"], True)
+        exec_res = run(WORLD, "exec", "A", "--state-dir", self.state, "--", f"/tmp/{ws_name}")
+        self.assertEqual((exec_res.returncode, exec_res.stdout), (0, "WS_TMP_OK\n"), exec_res.stderr)
+
+        if pathlib.Path("/var/tmp").exists() and os.path.realpath("/var/tmp") != os.path.realpath("/tmp"):
+            var_path_env = dict(os.environ, PATH=f"/var/tmp:{os.environ.get('PATH', '')}")
+            host_var_name = f"wt-host-var-{uuid.uuid4().hex[:8]}"
+            host_var_exe = pathlib.Path("/var/tmp") / host_var_name
+            host_var_exe.write_text("#!/bin/sh\necho HOST_VAR_TMP\n")
+            host_var_exe.chmod(0o755)
+            self.addCleanup(host_var_exe.unlink, missing_ok=True)
+            for target, extra_env in [(str(host_var_exe), {}), (host_var_name, {"env": var_path_env})]:
+                chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", target, **extra_env)
+                self.assertEqual(chk.returncode, 1, chk.stdout + chk.stderr)
+                report = json.loads(chk.stdout)
+                self.assertIs(report["ready"], False)
+                self.assertIs(report["checks"]["executable"]["ok"], False)
+
+            ws_var_name = f"wt-ws-var-{uuid.uuid4().hex[:8]}"
+            ws_var_exe = temp_a / "var/tmp" / ws_var_name
+            ws_var_exe.write_text("#!/bin/sh\necho WS_VAR_TMP_OK\n")
+            ws_var_exe.chmod(0o755)
+            self.addCleanup(ws_var_exe.unlink, missing_ok=True)
+            for target, extra_env in [(f"/var/tmp/{ws_var_name}", {}), (ws_var_name, {"env": var_path_env})]:
+                chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", target, **extra_env)
+                self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+                report = json.loads(chk.stdout)
+                self.assertIs(report["ready"], True)
+                self.assertIs(report["checks"]["executable"]["ok"], True)
+            exec_res = run(WORLD, "exec", "A", "--state-dir", self.state, "--", f"/var/tmp/{ws_var_name}")
+            self.assertEqual((exec_res.returncode, exec_res.stdout), (0, "WS_VAR_TMP_OK\n"), exec_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
