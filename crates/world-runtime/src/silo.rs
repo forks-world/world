@@ -1490,10 +1490,17 @@ fn check_target_executable(
     #[cfg(target_os = "linux")]
     {
         let _ = workspace_id;
-        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let path_var = std::env::var_os("PATH");
+        let default_path = std::ffi::OsStr::new("/bin:/usr/bin");
         let resolved = match temp {
-            Some(temp) => resolve_linux_executable_path_with_path(exe, workdir, temp, &path_var),
-            None => resolve_host_executable_path(exe, workdir, &path_var),
+            Some(temp) => {
+                resolve_linux_executable_path_with_path(exe, workdir, temp, path_var.as_deref())
+            }
+            None => resolve_host_executable_path(
+                exe,
+                workdir,
+                path_var.as_deref().unwrap_or(default_path),
+            ),
         };
         match resolved {
             Ok(resolved) => ExecutableCheck {
@@ -1629,14 +1636,16 @@ fn resolve_executable_in_mounts_with_invocation(
     name: &std::ffi::OsStr,
     workdir: &Path,
     mounts: &[(PathBuf, PathBuf)],
-    path_var: &std::ffi::OsStr,
+    path_var: Option<&std::ffi::OsStr>,
 ) -> Result<(PathBuf, PathBuf)> {
+    if name.is_empty() {
+        bail!("executable not found");
+    }
     let abs_workdir = workdir
         .canonicalize()
         .unwrap_or_else(|_| workdir.to_path_buf());
-    let path = Path::new(name);
-    if path.components().count() > 1 || path.is_absolute() {
-        let candidate = abs_workdir.join(path);
+    if name.as_bytes().contains(&b'/') {
+        let candidate = abs_workdir.join(Path::new(name));
         let resolved = match resolve_path_in_mounts(&candidate, mounts) {
             Ok(resolved) => resolved,
             Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
@@ -1647,14 +1656,13 @@ fn resolve_executable_in_mounts_with_invocation(
         ensure!(executable_file(&resolved), "executable not found");
         return Ok((candidate, resolved));
     }
-    if !path_var.is_empty() {
-        for entry in std::env::split_paths(path_var) {
-            let candidate = abs_workdir.join(entry).join(name);
-            if let Ok(resolved) = resolve_path_in_mounts(&candidate, mounts)
-                && executable_file(&resolved)
-            {
-                return Ok((candidate, resolved));
-            }
+    let search_path = path_var.unwrap_or_else(|| std::ffi::OsStr::new("/bin:/usr/bin"));
+    for entry in std::env::split_paths(search_path) {
+        let candidate = abs_workdir.join(entry).join(name);
+        if let Ok(resolved) = resolve_path_in_mounts(&candidate, mounts)
+            && executable_file(&resolved)
+        {
+            return Ok((candidate, resolved));
         }
     }
     bail!("executable not found in PATH")
@@ -1665,7 +1673,7 @@ fn resolve_executable_in_mounts(
     name: &std::ffi::OsStr,
     workdir: &Path,
     mounts: &[(PathBuf, PathBuf)],
-    path_var: &std::ffi::OsStr,
+    path_var: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
     resolve_executable_in_mounts_with_invocation(name, workdir, mounts, path_var)
         .map(|(_, resolved)| resolved)
@@ -1693,7 +1701,7 @@ fn resolve_linux_executable_path_with_path(
     name: &std::ffi::OsStr,
     workdir: &Path,
     temp: &Path,
-    path_var: &std::ffi::OsStr,
+    path_var: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
     let mounts = linux_temp_mounts(temp)?;
     resolve_executable_in_mounts(name, workdir, &mounts, path_var)
@@ -1704,7 +1712,7 @@ fn resolve_linux_shell_invocation_with_path(
     name: &std::ffi::OsStr,
     workdir: &Path,
     temp: &Path,
-    path_var: &std::ffi::OsStr,
+    path_var: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
     let mounts = linux_temp_mounts(temp)?;
     resolve_executable_in_mounts_with_invocation(name, workdir, &mounts, path_var)
@@ -1845,8 +1853,13 @@ fn write_wrapper_with_exe(
     let resolved_shell = resolve_shell_for_wrapper(shell, &dir, &temp)?;
     #[cfg(target_os = "linux")]
     let resolved_shell = {
-        let path_var = std::env::var_os("PATH").unwrap_or_default();
-        resolve_linux_shell_invocation_with_path(shell.as_os_str(), &dir, &temp, &path_var)?
+        let path_var = std::env::var_os("PATH");
+        resolve_linux_shell_invocation_with_path(
+            shell.as_os_str(),
+            &dir,
+            &temp,
+            path_var.as_deref(),
+        )?
     };
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let resolved_shell = {
@@ -5255,7 +5268,7 @@ mod native_lifecycle_tests {
                 host_tmp.join("host-only").as_os_str(),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .is_err()
         );
@@ -5264,7 +5277,7 @@ mod native_lifecycle_tests {
                 OsStr::new("host-only"),
                 &work,
                 &mounts,
-                host_tmp.as_os_str(),
+                Some(host_tmp.as_os_str()),
             )
             .is_err()
         );
@@ -5277,7 +5290,7 @@ mod native_lifecycle_tests {
                 host_tmp.join("ws-only").as_os_str(),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .unwrap(),
             ws_tool
@@ -5287,7 +5300,7 @@ mod native_lifecycle_tests {
                 OsStr::new("ws-only"),
                 &work,
                 &mounts,
-                host_tmp.as_os_str(),
+                Some(host_tmp.as_os_str()),
             )
             .unwrap(),
             ws_tool
@@ -5302,7 +5315,7 @@ mod native_lifecycle_tests {
                 host_tmp.join("shared").as_os_str(),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .unwrap(),
             ws_shared
@@ -5312,7 +5325,7 @@ mod native_lifecycle_tests {
                 OsStr::new("shared"),
                 &work,
                 &mounts,
-                host_tmp.as_os_str(),
+                Some(host_tmp.as_os_str()),
             )
             .unwrap(),
             ws_shared
@@ -5325,7 +5338,7 @@ mod native_lifecycle_tests {
                 host_var_tmp.join("vt-host").as_os_str(),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .is_err()
         );
@@ -5334,7 +5347,7 @@ mod native_lifecycle_tests {
                 OsStr::new("vt-host"),
                 &work,
                 &mounts,
-                host_var_tmp.as_os_str(),
+                Some(host_var_tmp.as_os_str()),
             )
             .is_err()
         );
@@ -5345,7 +5358,7 @@ mod native_lifecycle_tests {
                 host_var_tmp.join("vt-ws").as_os_str(),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .unwrap(),
             ws_vt_tool
@@ -5355,7 +5368,7 @@ mod native_lifecycle_tests {
                 OsStr::new("vt-ws"),
                 &work,
                 &mounts,
-                host_var_tmp.as_os_str(),
+                Some(host_var_tmp.as_os_str()),
             )
             .unwrap(),
             ws_vt_tool
@@ -5386,7 +5399,7 @@ mod native_lifecycle_tests {
                 in_host_var_tmp.join("vt-host-only").as_os_str(),
                 &work,
                 &in_mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .is_err()
         );
@@ -5397,7 +5410,7 @@ mod native_lifecycle_tests {
                 in_host_var_tmp.join("vt-ws-tool").as_os_str(),
                 &work,
                 &in_mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .unwrap(),
             in_ws_vt_tool
@@ -5407,7 +5420,7 @@ mod native_lifecycle_tests {
                 OsStr::new("vt-ws-tool"),
                 &work,
                 &in_mounts,
-                in_host_var_tmp.as_os_str(),
+                Some(in_host_var_tmp.as_os_str()),
             )
             .unwrap(),
             in_ws_vt_tool
@@ -5420,7 +5433,7 @@ mod native_lifecycle_tests {
                 OsStr::new("./link-to-ws"),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .unwrap(),
             ws_tool
@@ -5432,7 +5445,7 @@ mod native_lifecycle_tests {
                 OsStr::new("link-dir/nested"),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .unwrap(),
             ws_tmp.join("sub/nested")
@@ -5443,7 +5456,7 @@ mod native_lifecycle_tests {
                 OsStr::new("./link-to-host"),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .is_err()
         );
@@ -5457,7 +5470,7 @@ mod native_lifecycle_tests {
                 host_tmp.join("escape-secret").as_os_str(),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .is_err()
         );
@@ -5469,7 +5482,7 @@ mod native_lifecycle_tests {
                 host_tmp.join("escape-parent").as_os_str(),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .unwrap(),
             host_parent_tool
@@ -5482,7 +5495,7 @@ mod native_lifecycle_tests {
             host_tmp.join("loop-a").as_os_str(),
             &work,
             &mounts,
-            OsStr::new(""),
+            Some(OsStr::new("")),
         )
         .unwrap_err();
         assert!(
@@ -5501,7 +5514,7 @@ mod native_lifecycle_tests {
                 host_tmp.join("non-exec").as_os_str(),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .is_err()
         );
@@ -5510,7 +5523,7 @@ mod native_lifecycle_tests {
                 OsStr::new("non-exec"),
                 &work,
                 &mounts,
-                host_tmp.as_os_str(),
+                Some(host_tmp.as_os_str()),
             )
             .is_err()
         );
@@ -5520,7 +5533,7 @@ mod native_lifecycle_tests {
                 host_tmp.join("a-dir").as_os_str(),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .is_err()
         );
@@ -5529,10 +5542,64 @@ mod native_lifecycle_tests {
                 OsStr::new(&format!("{}/", host_tmp.join("ws-only").display())),
                 &work,
                 &mounts,
-                OsStr::new(""),
+                Some(OsStr::new("")),
             )
             .is_err()
         );
+
+        // Empty PATH (`Some("")`) searches cwd (`work`), not host_tmp or default `/bin:/usr/bin`.
+        let local_tool = work.join("local-tool");
+        write_with_mode(&local_tool, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("local-tool"),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .unwrap(),
+            local_tool
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("ws-only"),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+
+        // Unset PATH (`None`) falls back to `/bin:/usr/bin`.
+        let fake_bin = base.join("fake_bin");
+        let default_path_tool = fake_bin.join("default-path-tool");
+        write_with_mode(&default_path_tool, 0o755);
+        let default_mounts = vec![(PathBuf::from("/bin"), fake_bin.clone())];
+        let expected_default = (PathBuf::from("/bin/default-path-tool"), default_path_tool);
+        assert_eq!(
+            resolve_executable_in_mounts_with_invocation(
+                OsStr::new("default-path-tool"),
+                &work,
+                &default_mounts,
+                None,
+            )
+            .unwrap(),
+            expected_default
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("default-path-tool"),
+                &work,
+                &default_mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+
+        // Empty executable name is rejected.
+        let empty = OsStr::new("");
+        assert!(resolve_executable_in_mounts(empty, &work, &mounts, None).is_err());
+        assert!(resolve_executable_in_mounts(empty, &work, &mounts, Some(empty)).is_err());
     }
 
     #[test]
@@ -5600,7 +5667,7 @@ mod native_lifecycle_tests {
             host_tmp.join("sh").as_os_str(),
             work.path(),
             &mounts,
-            OsStr::new(""),
+            Some(OsStr::new("")),
         )
         .unwrap();
         assert_eq!(explicit_inv, host_tmp.join("sh"));
@@ -5610,7 +5677,7 @@ mod native_lifecycle_tests {
             OsStr::new("sh"),
             work.path(),
             &mounts,
-            host_tmp.as_os_str(),
+            Some(host_tmp.as_os_str()),
         )
         .unwrap();
         assert_eq!(path_inv, host_tmp.join("sh"));

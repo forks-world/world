@@ -2113,6 +2113,51 @@ while True:
         res = run(busybox_wrap, "echo BUSYBOX_APPLET_OK")
         self.assertEqual((res.returncode, res.stdout), (0, "BUSYBOX_APPLET_OK\n"), res.stderr)
 
+        unset_path_env = {k: v for k, v in os.environ.items() if k != "PATH"}
+        chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", "sh", env=unset_path_env)
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        report = json.loads(chk.stdout)
+        self.assertIs(report["ready"], True)
+        self.assertIs(report["checks"]["executable"]["ok"], True)
+
+        unset_wrap = self.root / "linux-unset-path-wrap-A"
+        gen = run(
+            WORLD,
+            "workspace",
+            "--state-dir",
+            self.state,
+            "wrapper",
+            "A",
+            "--shell",
+            "sh",
+            "--output",
+            unset_wrap,
+            env=unset_path_env,
+        )
+        self.assertEqual(gen.returncode, 0, gen.stderr)
+        res = run(unset_wrap, "echo UNSET_PATH_OK", env=unset_path_env)
+        self.assertEqual((res.returncode, res.stdout), (0, "UNSET_PATH_OK\n"), res.stderr)
+
+        empty_path_env = dict(os.environ, PATH="")
+        cwd_name = f"wt-cwd-{uuid.uuid4().hex[:8]}"
+        cwd_exe = self.root / "A" / cwd_name
+        cwd_exe.write_text("#!/bin/sh\necho CWD_EMPTY_PATH_OK\n")
+        cwd_exe.chmod(0o755)
+        self.addCleanup(cwd_exe.unlink, missing_ok=True)
+        chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", cwd_name, env=empty_path_env)
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        report = json.loads(chk.stdout)
+        self.assertIs(report["ready"], True)
+        self.assertIs(report["checks"]["executable"]["ok"], True)
+        exec_res = run(WORLD, "exec", "A", "--state-dir", self.state, "--", cwd_name, env=empty_path_env)
+        self.assertEqual((exec_res.returncode, exec_res.stdout), (0, "CWD_EMPTY_PATH_OK\n"), exec_res.stderr)
+
+        chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", "sh", env=empty_path_env)
+        self.assertEqual(chk.returncode, 1, chk.stdout + chk.stderr)
+        report = json.loads(chk.stdout)
+        self.assertIs(report["ready"], False)
+        self.assertIs(report["checks"]["executable"]["ok"], False)
+
 
 if __name__ == "__main__":
     unittest.main()
