@@ -1061,6 +1061,81 @@ termios.tcsetattr(fd, termios.TCSANOW, attrs)
             [],
         )
 
+    @unittest.skipUnless(sys.platform == "darwin", "native macOS check and wrapper CLI")
+    def test_native_workspace_check_wrapper_and_wrap_cli(self):
+        home = pathlib.Path(os.path.realpath(pathlib.Path(self.short.name) / "wrap-home"))
+        home.mkdir()
+        work = self.dir / "work-wrap"
+        work.mkdir()
+        state = self.dir / "state-wrap"
+        env = dict(os.environ, HOME=str(home))
+
+        create = run(WORLD, "workspace", "--state-dir", state, "create", "W", "--workdir", work, env=env)
+        self.assertEqual(create.returncode, 0, create.stderr)
+
+        # `workspace check` without alias reports ready=False (exit 1), but validates executable.
+        chk_ok = run(
+            WORLD, "workspace", "--state-dir", state, "check", "W", "--", PROBE, env=env
+        )
+        self.assertEqual(chk_ok.returncode, 1, chk_ok.stderr)
+        data = json.loads(chk_ok.stdout)
+        self.assertIs(data["ready"], False)
+        self.assertIs(data["checks"]["runtime_ready"]["ok"], False)
+        self.assertIs(data["checks"]["workdir"]["ok"], True)
+        self.assertIs(data["checks"]["temp_root"]["ok"], True)
+        self.assertIs(data["checks"]["silo_library"]["ok"], True)
+        self.assertIs(data["checks"]["executable"]["ok"], True)
+
+        # SIP binary fails executable check with hint.
+        chk_sip = run(
+            WORLD, "workspace", "--state-dir", state, "check", "W", "--", "/bin/sh", env=env
+        )
+        self.assertEqual(chk_sip.returncode, 1)
+        sip_data = json.loads(chk_sip.stdout)
+        self.assertIs(sip_data["checks"]["executable"]["ok"], False)
+        self.assertIn("SIP", sip_data["checks"]["executable"]["error"])
+
+        # `workspace wrapper` refuses SIP /bin/sh and succeeds with non-SIP binary.
+        wrapper_path = self.dir / "world-w-prefix"
+        bad_wrap = run(
+            WORLD, "workspace", "--state-dir", state, "wrapper", "W",
+            "--shell", "/bin/sh", "--output", wrapper_path, env=env,
+        )
+        self.assertEqual(bad_wrap.returncode, 125)
+        self.assertIn("SIP", bad_wrap.stderr)
+        self.assertFalse(wrapper_path.exists())
+
+        good_wrap = run(
+            WORLD, "workspace", "--state-dir", state, "wrapper", "W",
+            "--shell", PROBE, "--flag", "get", "--output", wrapper_path, env=env,
+        )
+        self.assertEqual(good_wrap.returncode, 0, good_wrap.stderr)
+        spec = json.loads(good_wrap.stdout)
+        self.assertEqual(spec["workspace"], "W")
+        self.assertEqual(spec["env"]["CLAUDE_CODE_SHELL_PREFIX"], str(wrapper_path.resolve()))
+        self.assertTrue(wrapper_path.exists())
+
+        # Generated wrapper refuses wrong arg count and forwards cleanly to `world wrap`
+        # (which fails cleanly because loopback alias is not configured).
+        wrong_argc = run(wrapper_path, env=env)
+        self.assertEqual(wrong_argc.returncode, 125)
+        self.assertIn("exactly 1 command argument", wrong_argc.stderr)
+
+        no_alias = run(wrapper_path, "127.0.0.1:1", env=env)
+        self.assertEqual(no_alias.returncode, 125)
+        self.assertIn("loopback alias", no_alias.stderr)
+
+        # `world wrap` rejects missing --shell on macOS and multi-arg commands.
+        no_shell = run(WORLD, "wrap", "--state-dir", state, "W", "--", "echo hi", env=env)
+        self.assertEqual(no_shell.returncode, 125)
+        self.assertIn("--shell", no_shell.stderr)
+
+        multi_arg = run(
+            WORLD, "wrap", "--state-dir", state, "--shell", PROBE, "W", "--", "a", "b", env=env
+        )
+        self.assertEqual(multi_arg.returncode, 125)
+        self.assertIn("exactly one", multi_arg.stderr)
+
     @unittest.skipUnless(SANDBOX, "requires macOS Seatbelt or Linux namespaces")
     def test_slow_output_consumer_does_not_lose_tail(self):
         for destination in ["stdout", "stderr"]:
@@ -1362,6 +1437,34 @@ class Silo(unittest.TestCase):
         refused = run(WORLD, "workspace", "--state-dir", self.state, "delete", "A", "--discard-runtime-data")
         self.assertEqual(refused.returncode, 125)
         self.assertIn("teardown", refused.stderr)
+
+    def test_check_ready_and_generated_wrapper_isolates_same_port(self):
+        chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", PROBE)
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        data = json.loads(chk.stdout)
+        self.assertIs(data["ready"], True)
+        self.assertIs(data["checks"]["executable"]["ok"], True)
+
+        wrappers = {}
+        for name in ("A", "B"):
+            wpath = self.root / f"wrap-{name}"
+            gen = run(
+                WORLD, "workspace", "--state-dir", self.state, "wrapper", name,
+                "--shell", PROBE, "--flag", "get", "--output", wpath,
+            )
+            self.assertEqual(gen.returncode, 0, gen.stderr)
+            wrappers[name] = wpath
+
+        with serving(self.command("A", "serve", "127.0.0.1:0", "WRAP_A")) as (_, port):
+            with serving(self.command("B", "serve", f"127.0.0.1:{port}", "WRAP_B")):
+                for name, expected in (("A", "WRAP_A"), ("B", "WRAP_B")):
+                    res = run(wrappers[name], f"127.0.0.1:{port}")
+                    self.assertEqual((res.returncode, res.stdout), (0, expected), res.stderr)
+
+        with serving([PROBE, "serve", "127.0.0.1:0", "HOST_ONLY"]) as (_, host_port):
+            res = run(wrappers["A"], f"127.0.0.1:{host_port}")
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("HOST_ONLY", res.stdout)
 
 
 @unittest.skipUnless(LINUX, "Linux World namespaces")
@@ -1904,6 +2007,156 @@ while True:
                 os.kill(holders["C"]["pid"], 0)
                 time.sleep(0.1)
         self.assertEqual(run(*self.command("C", "fd", "999")).returncode, 125)
+
+    def test_check_wrapper_and_wrap_on_linux(self):
+        chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", "/bin/sh")
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        self.assertIs(json.loads(chk.stdout)["ready"], True)
+
+        wpath = self.root / "linux-wrap-A"
+        gen = run(
+            WORLD, "workspace", "--state-dir", self.state, "wrapper", "A", "--output", wpath
+        )
+        self.assertEqual(gen.returncode, 0, gen.stderr)
+        res = run(wpath, "echo LINUX_WRAP_OK > /tmp/wrap-test && cat /tmp/wrap-test")
+        self.assertEqual((res.returncode, res.stdout), (0, "LINUX_WRAP_OK\n"), res.stderr)
+        self.assertEqual((self.temp_root("A") / "tmp/wrap-test").read_text(), "LINUX_WRAP_OK\n")
+
+        temp_a = self.temp_root("A")
+        tmp_path_env = dict(os.environ, PATH=f"/tmp:{os.environ.get('PATH', '')}")
+
+        host_name = f"wt-host-{uuid.uuid4().hex[:8]}"
+        host_tmp_exe = pathlib.Path("/tmp") / host_name
+        host_tmp_exe.write_text("#!/bin/sh\necho HOST_TMP\n")
+        host_tmp_exe.chmod(0o755)
+        self.addCleanup(host_tmp_exe.unlink, missing_ok=True)
+        for target, extra_env in [(str(host_tmp_exe), {}), (host_name, {"env": tmp_path_env})]:
+            chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", target, **extra_env)
+            self.assertEqual(chk.returncode, 1, chk.stdout + chk.stderr)
+            report = json.loads(chk.stdout)
+            self.assertIs(report["ready"], False)
+            self.assertIs(report["checks"]["executable"]["ok"], False)
+
+        ws_name = f"wt-ws-{uuid.uuid4().hex[:8]}"
+        ws_tmp_exe = temp_a / "tmp" / ws_name
+        ws_tmp_exe.write_text("#!/bin/sh\necho WS_TMP_OK\n")
+        ws_tmp_exe.chmod(0o755)
+        self.addCleanup(ws_tmp_exe.unlink, missing_ok=True)
+        for target, extra_env in [(f"/tmp/{ws_name}", {}), (ws_name, {"env": tmp_path_env})]:
+            chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", target, **extra_env)
+            self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+            report = json.loads(chk.stdout)
+            self.assertIs(report["ready"], True)
+            self.assertIs(report["checks"]["executable"]["ok"], True)
+        exec_res = run(WORLD, "exec", "A", "--state-dir", self.state, "--", f"/tmp/{ws_name}")
+        self.assertEqual((exec_res.returncode, exec_res.stdout), (0, "WS_TMP_OK\n"), exec_res.stderr)
+
+        if pathlib.Path("/var/tmp").exists() and os.path.realpath("/var/tmp") != os.path.realpath("/tmp"):
+            var_path_env = dict(os.environ, PATH=f"/var/tmp:{os.environ.get('PATH', '')}")
+            host_var_name = f"wt-host-var-{uuid.uuid4().hex[:8]}"
+            host_var_exe = pathlib.Path("/var/tmp") / host_var_name
+            host_var_exe.write_text("#!/bin/sh\necho HOST_VAR_TMP\n")
+            host_var_exe.chmod(0o755)
+            self.addCleanup(host_var_exe.unlink, missing_ok=True)
+            for target, extra_env in [(str(host_var_exe), {}), (host_var_name, {"env": var_path_env})]:
+                chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", target, **extra_env)
+                self.assertEqual(chk.returncode, 1, chk.stdout + chk.stderr)
+                report = json.loads(chk.stdout)
+                self.assertIs(report["ready"], False)
+                self.assertIs(report["checks"]["executable"]["ok"], False)
+
+            ws_var_name = f"wt-ws-var-{uuid.uuid4().hex[:8]}"
+            ws_var_exe = temp_a / "var/tmp" / ws_var_name
+            ws_var_exe.write_text("#!/bin/sh\necho WS_VAR_TMP_OK\n")
+            ws_var_exe.chmod(0o755)
+            self.addCleanup(ws_var_exe.unlink, missing_ok=True)
+            for target, extra_env in [(f"/var/tmp/{ws_var_name}", {}), (ws_var_name, {"env": var_path_env})]:
+                chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", target, **extra_env)
+                self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+                report = json.loads(chk.stdout)
+                self.assertIs(report["ready"], True)
+                self.assertIs(report["checks"]["executable"]["ok"], True)
+            exec_res = run(WORLD, "exec", "A", "--state-dir", self.state, "--", f"/var/tmp/{ws_var_name}")
+            self.assertEqual((exec_res.returncode, exec_res.stdout), (0, "WS_VAR_TMP_OK\n"), exec_res.stderr)
+
+        fake_busybox = self.root / "fake-busybox"
+        fake_busybox.write_text(
+            "#!/bin/sh\n"
+            'if [ "$(basename "$0")" != "sh" ]; then\n'
+            '  echo "unexpected applet: $0" >&2\n'
+            "  exit 99\n"
+            "fi\n"
+            'if [ "$1" = "-c" ]; then\n'
+            "  shift\n"
+            '  exec /bin/sh -c "$1"\n'
+            "fi\n"
+            "exit 98\n"
+        )
+        fake_busybox.chmod(0o755)
+        applet_sh = self.root / "sh"
+        applet_sh.symlink_to(fake_busybox)
+        busybox_wrap = self.root / "linux-busybox-wrap-A"
+        gen = run(
+            WORLD,
+            "workspace",
+            "--state-dir",
+            self.state,
+            "wrapper",
+            "A",
+            "--shell",
+            applet_sh,
+            "--output",
+            busybox_wrap,
+        )
+        self.assertEqual(gen.returncode, 0, gen.stderr)
+        self.assertEqual(json.loads(gen.stdout)["shell"], str(applet_sh))
+        res = run(busybox_wrap, "echo BUSYBOX_APPLET_OK")
+        self.assertEqual((res.returncode, res.stdout), (0, "BUSYBOX_APPLET_OK\n"), res.stderr)
+
+        unset_path_env = {k: v for k, v in os.environ.items() if k != "PATH"}
+        chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", "sh", env=unset_path_env)
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        report = json.loads(chk.stdout)
+        self.assertIs(report["ready"], True)
+        self.assertIs(report["checks"]["executable"]["ok"], True)
+
+        unset_wrap = self.root / "linux-unset-path-wrap-A"
+        gen = run(
+            WORLD,
+            "workspace",
+            "--state-dir",
+            self.state,
+            "wrapper",
+            "A",
+            "--shell",
+            "sh",
+            "--output",
+            unset_wrap,
+            env=unset_path_env,
+        )
+        self.assertEqual(gen.returncode, 0, gen.stderr)
+        res = run(unset_wrap, "echo UNSET_PATH_OK", env=unset_path_env)
+        self.assertEqual((res.returncode, res.stdout), (0, "UNSET_PATH_OK\n"), res.stderr)
+
+        empty_path_env = dict(os.environ, PATH="")
+        cwd_name = f"wt-cwd-{uuid.uuid4().hex[:8]}"
+        cwd_exe = self.root / "A" / cwd_name
+        cwd_exe.write_text("#!/bin/sh\necho CWD_EMPTY_PATH_OK\n")
+        cwd_exe.chmod(0o755)
+        self.addCleanup(cwd_exe.unlink, missing_ok=True)
+        chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", cwd_name, env=empty_path_env)
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+        report = json.loads(chk.stdout)
+        self.assertIs(report["ready"], True)
+        self.assertIs(report["checks"]["executable"]["ok"], True)
+        exec_res = run(WORLD, "exec", "A", "--state-dir", self.state, "--", cwd_name, env=empty_path_env)
+        self.assertEqual((exec_res.returncode, exec_res.stdout), (0, "CWD_EMPTY_PATH_OK\n"), exec_res.stderr)
+
+        chk = run(WORLD, "workspace", "--state-dir", self.state, "check", "A", "--", "sh", env=empty_path_env)
+        self.assertEqual(chk.returncode, 1, chk.stdout + chk.stderr)
+        report = json.loads(chk.stdout)
+        self.assertIs(report["ready"], False)
+        self.assertIs(report["checks"]["executable"]["ok"], False)
 
 
 if __name__ == "__main__":

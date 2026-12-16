@@ -63,6 +63,23 @@ enum Commands {
         #[arg(last = true, required = true)]
         command: Vec<OsString>,
     },
+    /// Execute a single shell command string inside a native workspace using a
+    /// verified non-SIP shell (for CLAUDE_CODE_SHELL_PREFIX integration).
+    Wrap {
+        workspace: String,
+        /// Non-SIP shell executable (required on macOS; defaults to /bin/sh on Linux).
+        #[arg(long)]
+        shell: Option<PathBuf>,
+        /// Flag passed before the command string (e.g. -c).
+        #[arg(long, default_value = "-c", allow_hyphen_values = true)]
+        flag: OsString,
+        #[arg(long)]
+        state_dir: Option<PathBuf>,
+        #[arg(long,default_value="5m",value_parser=humantime::parse_duration)]
+        timeout: Duration,
+        #[arg(last = true, required = true)]
+        command: Vec<OsString>,
+    },
 }
 #[derive(Subcommand)]
 enum Service {
@@ -175,6 +192,32 @@ enum Workspace {
     },
     Show {
         workspace: String,
+    },
+    /// Check native workspace readiness and optional executable compatibility
+    /// without mutating state or spawning the command.
+    Check {
+        workspace: String,
+        #[arg(last = true)]
+        command: Vec<OsString>,
+    },
+    /// Generate a single-path executable wrapper script (for CLAUDE_CODE_SHELL_PREFIX)
+    /// that invokes `world wrap` with a verified non-SIP shell.
+    Wrapper {
+        workspace: String,
+        /// Non-SIP shell executable (required on macOS; defaults to /bin/sh on Linux).
+        #[arg(long)]
+        shell: Option<PathBuf>,
+        /// Flag passed before the command string (e.g. -c).
+        #[arg(long, default_value = "-c", allow_hyphen_values = true)]
+        flag: String,
+        #[arg(long,default_value="5m",value_parser=humantime::parse_duration)]
+        timeout: Duration,
+        /// Destination path for the executable wrapper script.
+        #[arg(long)]
+        output: PathBuf,
+        /// Overwrite an existing regular file at --output.
+        #[arg(long)]
+        force: bool,
     },
     /// Save a named checkpoint of a stopped forkfs-backed workspace.
     Checkpoint {
@@ -540,6 +583,46 @@ async fn execute(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                     }
                     Ok(0)
                 }
+                Workspace::Check { workspace, command } => {
+                    anyhow::ensure!(
+                        apple_vm::get(&state, &workspace)?.is_none(),
+                        "workspace check targets native workspaces; use `world workspace show {workspace}` for Linux VM workspaces"
+                    );
+                    let report =
+                        silo::check(&state, &workspace, command.first().map(|s| s.as_os_str()))?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                    Ok(i32::from(!report.ready))
+                }
+                Workspace::Wrapper {
+                    workspace,
+                    shell,
+                    flag,
+                    timeout,
+                    output,
+                    force,
+                } => {
+                    anyhow::ensure!(
+                        apple_vm::get(&state, &workspace)?.is_none(),
+                        "workspace wrapper targets native workspaces; for a Linux VM workspace use `world exec {workspace} -- sh -c <command>`"
+                    );
+                    anyhow::ensure!(
+                        !timeout.is_zero() && timeout <= Duration::from_secs(24 * 60 * 60),
+                        "timeout must be between 1s and 24h"
+                    );
+                    let shell = resolve_wrap_shell(shell)?;
+                    let timeout_str = humantime::format_duration(timeout).to_string();
+                    let spec = silo::write_wrapper(
+                        &state,
+                        &workspace,
+                        &shell,
+                        &flag,
+                        &timeout_str,
+                        &output,
+                        force,
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&spec)?);
+                    Ok(0)
+                }
                 Workspace::Setup {
                     workspace,
                     recreate_missing,
@@ -696,6 +779,44 @@ async fn execute(cli: Cli, cancel: CancellationToken) -> Result<i32> {
                 silo::exec(&state, world, command, timeout, cancel).await
             }
         }
+        Commands::Wrap {
+            workspace,
+            shell,
+            flag,
+            state_dir,
+            timeout,
+            command,
+        } => {
+            let state = state_dir.map(Ok).unwrap_or_else(silo::default_state_dir)?;
+            anyhow::ensure!(
+                apple_vm::get(&state, &workspace)?.is_none(),
+                "world wrap targets native workspaces; for a Linux VM workspace use `world exec {workspace} -- sh -c <command>`"
+            );
+            anyhow::ensure!(
+                command.len() == 1 && !command[0].is_empty(),
+                "world wrap expects exactly one non-empty shell command string after --"
+            );
+            anyhow::ensure!(!flag.is_empty(), "--flag must not be empty");
+            let shell = resolve_wrap_shell(shell)?;
+            let world = silo::get(&state, &workspace)?;
+            let argv = vec![
+                shell.into_os_string(),
+                flag,
+                command.into_iter().next().unwrap(),
+            ];
+            silo::exec(&state, world, argv, timeout, cancel).await
+        }
+    }
+}
+
+fn resolve_wrap_shell(shell: Option<PathBuf>) -> Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        shell.context("macOS native wrap requires --shell <non-sip-shell>")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(shell.unwrap_or_else(|| PathBuf::from("/bin/sh")))
     }
 }
 

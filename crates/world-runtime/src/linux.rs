@@ -381,7 +381,7 @@ pub(crate) struct PrivateTemp {
 /// Where the host /var/tmp really is, symlinks resolved (it may point at,
 /// say, a persistent volume, or into /tmp).
 #[derive(Debug, PartialEq)]
-enum VarTmp {
+pub(crate) enum VarTmp {
     /// No /var/tmp entry at all (e.g. a minimal container): nothing to
     /// replace. Creating one takes root, so this is a stable state.
     Absent,
@@ -396,7 +396,7 @@ enum VarTmp {
 /// Anything but a missing entry or a resolvable directory (a dangling
 /// symlink, a lookup error) fails: skipping the mount would let the host
 /// /var/tmp show through once it resolves.
-fn var_tmp_placement(var_tmp: &Path, tmp: &Path) -> Result<VarTmp> {
+pub(crate) fn var_tmp_placement(var_tmp: &Path, tmp: &Path) -> Result<VarTmp> {
     if let Err(error) = var_tmp.symlink_metadata() {
         if error.kind() == std::io::ErrorKind::NotFound {
             return Ok(VarTmp::Absent);

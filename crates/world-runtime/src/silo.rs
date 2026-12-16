@@ -8,14 +8,14 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{CString, OsString},
     fs::{File, OpenOptions},
     io::Write,
     net::{Ipv4Addr, SocketAddrV4, TcpListener},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::Duration,
 };
 #[cfg(target_os = "macos")]
@@ -58,6 +58,62 @@ pub struct NativeShow {
     pub execution_os: &'static str,
     #[serde(flatten)]
     pub observation: NativeObservation,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CheckItem {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutableCheck {
+    pub ok: bool,
+    pub input: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeChecks {
+    pub runtime_ready: CheckItem,
+    pub workdir: CheckItem,
+    pub temp_root: CheckItem,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub silo_library: Option<CheckItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executable: Option<ExecutableCheck>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NativeCheck {
+    #[serde(flatten)]
+    pub world: World,
+    pub backend: &'static str,
+    pub execution_os: &'static str,
+    #[serde(flatten)]
+    pub observation: NativeObservation,
+    pub ready: bool,
+    pub checks: NativeChecks,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WrapperSpec {
+    pub wrapper: PathBuf,
+    pub workspace: String,
+    pub shell: PathBuf,
+    pub flag: String,
+    pub timeout: String,
+    pub env: BTreeMap<String, String>,
 }
 
 /// Directory holding the workspace registry when `--state-dir` is not given
@@ -1057,6 +1113,824 @@ pub fn show(state: &Path, id: &str) -> Result<NativeShow> {
         backend: "native",
         execution_os: std::env::consts::OS,
         observation,
+    })
+}
+
+/// Read-only preflight check for a native workspace and an optional executable.
+/// Never mutates the registry, creates directories, requires sudo, or spawns
+/// the target executable.
+pub fn check(state: &Path, id: &str, executable: Option<&std::ffi::OsStr>) -> Result<NativeCheck> {
+    supported()?;
+    let world = registry(state)?
+        .remove(id)
+        .context("unknown workspace; run world workspace create first")?;
+    valid(&world, id)?;
+    let observation = observe(state, &world);
+
+    let runtime_ready = if observation.status == "ready" {
+        CheckItem {
+            ok: true,
+            path: None,
+            error: None,
+            hint: None,
+        }
+    } else {
+        #[cfg(target_os = "macos")]
+        let (error, hint) = (
+            format!("workspace loopback alias {} is not configured", world.ip),
+            format!("Run `world workspace setup {}` (requires sudo).", world.id),
+        );
+        #[cfg(target_os = "linux")]
+        let (error, hint) = (
+            observation.observation_error.clone().unwrap_or_else(|| {
+                format!(
+                    "workspace namespace holder is not ready (status: {})",
+                    observation.status
+                )
+            }),
+            format!("Run `world workspace setup {}`.", world.id),
+        );
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let (error, hint) = (
+            "native workspace isolation requires macOS or Linux".to_string(),
+            String::new(),
+        );
+        CheckItem {
+            ok: false,
+            path: None,
+            error: Some(error),
+            hint: (!hint.is_empty()).then_some(hint),
+        }
+    };
+
+    let (workdir, resolved_workdir) = match exec_workdir(&world) {
+        Ok(dir) => (
+            CheckItem {
+                ok: true,
+                path: Some(dir.clone()),
+                error: None,
+                hint: None,
+            },
+            Some(dir),
+        ),
+        Err(err) => (
+            CheckItem {
+                ok: false,
+                path: Some(world.workdir.clone()),
+                error: Some(format!("{err:#}")),
+                hint: stale_workdir(&world.workdir).then(|| {
+                    format!(
+                        "Re-point with `world workspace create {} --workdir <dir outside /tmp>`.",
+                        world.id
+                    )
+                }),
+            },
+            None,
+        ),
+    };
+
+    let temp_root = check_temp_root_readonly(state, &world);
+
+    #[cfg(target_os = "macos")]
+    let silo_library = Some(match silo_library_path() {
+        Ok(path) => CheckItem {
+            ok: true,
+            path: Some(path),
+            error: None,
+            hint: None,
+        },
+        Err(err) => CheckItem {
+            ok: false,
+            path: None,
+            error: Some(format!("{err:#}")),
+            hint: Some(
+                "Build with `cargo build --workspace --locked` so libworld_silo_bind.dylib sits beside `world`."
+                    .into(),
+            ),
+        },
+    });
+    #[cfg(not(target_os = "macos"))]
+    let silo_library: Option<CheckItem> = None;
+
+    let executable_check = executable.map(|exe| {
+        check_target_executable(
+            exe,
+            resolved_workdir.as_deref().unwrap_or(&world.workdir),
+            world.temp_root.as_deref(),
+            &world.id,
+        )
+    });
+
+    let ready = runtime_ready.ok
+        && workdir.ok
+        && temp_root.ok
+        && silo_library.as_ref().is_none_or(|c| c.ok)
+        && executable_check.as_ref().is_none_or(|c| c.ok);
+
+    Ok(NativeCheck {
+        world,
+        backend: "native",
+        execution_os: std::env::consts::OS,
+        observation,
+        ready,
+        checks: NativeChecks {
+            runtime_ready,
+            workdir,
+            temp_root,
+            silo_library,
+            executable: executable_check,
+        },
+    })
+}
+
+fn read_registry_id_readonly(state: &Path) -> Result<Option<String>> {
+    match File::open(state.join("registry-id")) {
+        Ok(file) => {
+            let id: String = serde_json::from_reader(file).context("read registry-id")?;
+            ensure!(
+                id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid registry-id"
+            );
+            Ok(Some(id))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).context("read registry-id"),
+    }
+}
+
+fn check_temp_root_readonly(state: &Path, world: &World) -> CheckItem {
+    let Some(root) = world.temp_root.as_deref() else {
+        return CheckItem {
+            ok: false,
+            path: None,
+            error: Some("legacy workspace has no recorded temp_root".into()),
+            hint: Some(format!(
+                "Run `world workspace show {}` or `world workspace setup {}` to record a private temp root.",
+                world.id, world.id
+            )),
+        };
+    };
+    let home = match temp_root_home(root, world.ip) {
+        Ok(home) => home,
+        Err(err) => {
+            return CheckItem {
+                ok: false,
+                path: Some(root.to_path_buf()),
+                error: Some(format!("{err:#}")),
+                hint: None,
+            };
+        }
+    };
+    let tmp_root_fd = match open_existing_tmp_root(home, "open HOME for temp root check") {
+        Ok(Some(fd)) => fd,
+        Ok(None) => {
+            return CheckItem {
+                ok: false,
+                path: Some(root.to_path_buf()),
+                error: Some("workspace private temp root does not exist on disk".into()),
+                hint: Some(format!("Run `world workspace setup {}`.", world.id)),
+            };
+        }
+        Err(err) => {
+            return CheckItem {
+                ok: false,
+                path: Some(root.to_path_buf()),
+                error: Some(format!("{err:#}")),
+                hint: None,
+            };
+        }
+    };
+    let ip_fd = match open_existing_dir(&tmp_root_fd, &world.ip.to_string(), "workspace temp root")
+    {
+        Ok(Some(fd)) => fd,
+        Ok(None) => {
+            return CheckItem {
+                ok: false,
+                path: Some(root.to_path_buf()),
+                error: Some("workspace private temp root is missing on disk".into()),
+                hint: Some(format!("Run `world workspace setup {}`.", world.id)),
+            };
+        }
+        Err(err) => {
+            return CheckItem {
+                ok: false,
+                path: Some(root.to_path_buf()),
+                error: Some(format!("{err:#}")),
+                hint: None,
+            };
+        }
+    };
+    let reg_id = match read_registry_id_readonly(state) {
+        Ok(id) => id,
+        Err(err) => {
+            return CheckItem {
+                ok: false,
+                path: Some(root.to_path_buf()),
+                error: Some(format!("{err:#}")),
+                hint: None,
+            };
+        }
+    };
+    if let Some(reg_id) = reg_id {
+        let mut expected_owner = reg_id.into_bytes();
+        expected_owner.push(b'\n');
+        expected_owner.extend_from_slice(world.id.as_bytes());
+        expected_owner.push(b'\n');
+        let marker_name = CString::new(ROOT_OWNER).unwrap();
+        // SAFETY: `ip_fd` is a valid directory fd and `marker_name` is NUL-terminated.
+        let marker_fd = unsafe {
+            libc::openat(
+                ip_fd.as_raw_fd(),
+                marker_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if marker_fd >= 0 {
+            // SAFETY: `marker_fd` was returned by `openat`.
+            let marker_file = unsafe { File::from_raw_fd(marker_fd) };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(marker_file.as_raw_fd(), &mut st) } != 0 {
+                return CheckItem {
+                    ok: false,
+                    path: Some(root.to_path_buf()),
+                    error: Some(format!(
+                        "stat workspace temp root owner: {}",
+                        std::io::Error::last_os_error()
+                    )),
+                    hint: None,
+                };
+            }
+            // SAFETY: getuid takes no arguments.
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+                || st.st_uid != unsafe { libc::getuid() }
+            {
+                return CheckItem {
+                    ok: false,
+                    path: Some(root.to_path_buf()),
+                    error: Some("workspace temp root owner marker is invalid".into()),
+                    hint: Some(format!("Run `world workspace setup {}`.", world.id)),
+                };
+            }
+            use std::io::Read;
+            let mut contents = Vec::new();
+            if let Err(err) = marker_file.take(512).read_to_end(&mut contents) {
+                return CheckItem {
+                    ok: false,
+                    path: Some(root.to_path_buf()),
+                    error: Some(format!("read workspace temp root owner: {err}")),
+                    hint: None,
+                };
+            }
+            if contents != expected_owner {
+                return CheckItem {
+                    ok: false,
+                    path: Some(root.to_path_buf()),
+                    error: Some("workspace temp root now belongs to another workspace".into()),
+                    hint: Some(format!(
+                        "Run `world workspace setup {}` to allocate a fresh address.",
+                        world.id
+                    )),
+                };
+            }
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOENT) {
+                return CheckItem {
+                    ok: false,
+                    path: Some(root.to_path_buf()),
+                    error: Some(format!("open workspace temp root owner: {err}")),
+                    hint: None,
+                };
+            }
+        }
+    }
+    if let Err(err) = (|| -> Result<()> {
+        let _ = open_existing_dir(&ip_fd, "tmp", "workspace temp root/tmp")?;
+        if let Some(var_fd) = open_existing_dir(&ip_fd, "var", "workspace temp root/var")? {
+            let _ = open_existing_dir(&var_fd, "tmp", "workspace temp root/var/tmp")?;
+        }
+        Ok(())
+    })() {
+        return CheckItem {
+            ok: false,
+            path: Some(root.to_path_buf()),
+            error: Some(format!("{err:#}")),
+            hint: None,
+        };
+    }
+    CheckItem {
+        ok: true,
+        path: Some(root.to_path_buf()),
+        error: None,
+        hint: None,
+    }
+}
+
+fn check_target_executable(
+    exe: &std::ffi::OsStr,
+    workdir: &Path,
+    temp: Option<&Path>,
+    workspace_id: &str,
+) -> ExecutableCheck {
+    let input = exe.to_string_lossy().into_owned();
+    #[cfg(target_os = "macos")]
+    {
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let resolved = match temp {
+            Some(temp) => resolve_executable_path_with_path(exe, workdir, temp, &path_var),
+            None => resolve_host_executable_path(exe, workdir, &path_var),
+        };
+        let resolved = match resolved {
+            Ok(path) => path,
+            Err(err) => {
+                return ExecutableCheck {
+                    ok: false,
+                    input,
+                    resolved: None,
+                    error: Some(format!("{err:#}")),
+                    hint: None,
+                };
+            }
+        };
+        match validate_macos_executable(&resolved) {
+            Ok(()) => ExecutableCheck {
+                ok: true,
+                input,
+                resolved: Some(resolved),
+                error: None,
+                hint: None,
+            },
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let hint = if msg.contains("Hardened Runtime")
+                    || msg.contains("CS_RESTRICT")
+                    || msg.contains("__RESTRICT")
+                {
+                    Some(format!(
+                        "For Coding Agents like Claude Code, generate a single-path wrapper with `world workspace wrapper {workspace_id} --shell <non-sip-shell> --output <path>` and set CLAUDE_CODE_SHELL_PREFIX, or use a Linux VM workspace (--os linux)."
+                    ))
+                } else if msg.contains("SIP-protected") || msg.contains("non-SIP interpreter") {
+                    Some(
+                        "Use a non-SIP binary (e.g. Homebrew toolchain) or a Linux VM workspace (--os linux)."
+                            .into(),
+                    )
+                } else {
+                    None
+                };
+                ExecutableCheck {
+                    ok: false,
+                    input,
+                    resolved: Some(resolved),
+                    error: Some(msg),
+                    hint,
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = workspace_id;
+        let path_var = std::env::var_os("PATH");
+        let default_path = std::ffi::OsStr::new("/bin:/usr/bin");
+        let resolved = match temp {
+            Some(temp) => {
+                resolve_linux_executable_path_with_path(exe, workdir, temp, path_var.as_deref())
+            }
+            None => resolve_host_executable_path(
+                exe,
+                workdir,
+                path_var.as_deref().unwrap_or(default_path),
+            ),
+        };
+        match resolved {
+            Ok(resolved) => ExecutableCheck {
+                ok: true,
+                input,
+                resolved: Some(resolved),
+                error: None,
+                hint: None,
+            },
+            Err(err) => ExecutableCheck {
+                ok: false,
+                input,
+                resolved: None,
+                error: Some(format!("{err:#}")),
+                hint: None,
+            },
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (temp, workspace_id);
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        match resolve_host_executable_path(exe, workdir, &path_var) {
+            Ok(resolved) => ExecutableCheck {
+                ok: true,
+                input,
+                resolved: Some(resolved),
+                error: None,
+                hint: None,
+            },
+            Err(err) => ExecutableCheck {
+                ok: false,
+                input,
+                resolved: None,
+                error: Some(format!("{err:#}")),
+                hint: None,
+            },
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn translate_in_mounts(virtual_path: &Path, mounts: &[(PathBuf, PathBuf)]) -> PathBuf {
+    for (mp, target) in mounts {
+        if let Ok(rest) = virtual_path.strip_prefix(mp) {
+            return if rest.as_os_str().is_empty() {
+                target.clone()
+            } else {
+                target.join(rest)
+            };
+        }
+    }
+    virtual_path.to_path_buf()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_mount_point(virtual_path: &Path, mounts: &[(PathBuf, PathBuf)]) -> bool {
+    mounts.iter().any(|(mp, _)| mp == virtual_path)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_path_in_mounts(path: &Path, mounts: &[(PathBuf, PathBuf)]) -> std::io::Result<PathBuf> {
+    if !path.is_absolute() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    if path.as_os_str().as_bytes().ends_with(b"/") {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    let mut queue: VecDeque<OsString> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(name) => Some(name.to_os_string()),
+            Component::ParentDir => Some(OsString::from("..")),
+            Component::CurDir => Some(OsString::from(".")),
+            Component::RootDir | Component::Prefix(_) => None,
+        })
+        .collect();
+    let mut resolved = PathBuf::from("/");
+    let mut symlinks_followed = 0usize;
+    while let Some(part) = queue.pop_front() {
+        if part == "." {
+            continue;
+        }
+        if part == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next_virtual = resolved.join(&part);
+        let physical = translate_in_mounts(&next_virtual, mounts);
+        let meta = std::fs::symlink_metadata(&physical)?;
+        if is_mount_point(&next_virtual, mounts) {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            resolved = next_virtual;
+        } else if meta.file_type().is_symlink() {
+            symlinks_followed += 1;
+            if symlinks_followed > 40 {
+                return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            let target = std::fs::read_link(&physical)?;
+            if target.as_os_str().as_bytes().ends_with(b"/") && queue.is_empty() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            if target.is_absolute() {
+                resolved = PathBuf::from("/");
+            }
+            let target_parts: Vec<OsString> = target
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(name) => Some(name.to_os_string()),
+                    Component::ParentDir => Some(OsString::from("..")),
+                    Component::CurDir => Some(OsString::from(".")),
+                    Component::RootDir | Component::Prefix(_) => None,
+                })
+                .collect();
+            for part in target_parts.into_iter().rev() {
+                queue.push_front(part);
+            }
+        } else {
+            if !queue.is_empty() && !meta.is_dir() {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+            resolved = next_virtual;
+        }
+    }
+    let final_physical = translate_in_mounts(&resolved, mounts);
+    final_physical.canonicalize()
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_executable_in_mounts_with_invocation(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    mounts: &[(PathBuf, PathBuf)],
+    path_var: Option<&std::ffi::OsStr>,
+) -> Result<(PathBuf, PathBuf)> {
+    if name.is_empty() {
+        bail!("executable not found");
+    }
+    let abs_workdir = workdir
+        .canonicalize()
+        .unwrap_or_else(|_| workdir.to_path_buf());
+    if name.as_bytes().contains(&b'/') {
+        let candidate = abs_workdir.join(Path::new(name));
+        let resolved = match resolve_path_in_mounts(&candidate, mounts) {
+            Ok(resolved) => resolved,
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(err).context("resolve executable");
+            }
+            Err(_) => bail!("executable not found"),
+        };
+        ensure!(executable_file(&resolved), "executable not found");
+        return Ok((candidate, resolved));
+    }
+    let search_path = path_var.unwrap_or_else(|| std::ffi::OsStr::new("/bin:/usr/bin"));
+    for entry in std::env::split_paths(search_path) {
+        let candidate = abs_workdir.join(entry).join(name);
+        if let Ok(resolved) = resolve_path_in_mounts(&candidate, mounts)
+            && executable_file(&resolved)
+        {
+            return Ok((candidate, resolved));
+        }
+    }
+    bail!("executable not found in PATH")
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_executable_in_mounts(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    mounts: &[(PathBuf, PathBuf)],
+    path_var: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    resolve_executable_in_mounts_with_invocation(name, workdir, mounts, path_var)
+        .map(|(_, resolved)| resolved)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_temp_mounts(temp: &Path) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let tmp_real = Path::new("/tmp")
+        .canonicalize()
+        .context("resolve host /tmp")?;
+    let mut mounts = vec![(tmp_real.clone(), temp.join("tmp"))];
+    match crate::linux::var_tmp_placement(Path::new("/var/tmp"), Path::new("/tmp"))? {
+        crate::linux::VarTmp::Absent | crate::linux::VarTmp::SameAsTmp => {}
+        crate::linux::VarTmp::Outside(target) => mounts.push((target, temp.join("var/tmp"))),
+        crate::linux::VarTmp::InsideTmp(rest) => {
+            mounts.push((tmp_real.join(rest), temp.join("var/tmp")));
+        }
+    }
+    mounts.sort_by_key(|a| std::cmp::Reverse(a.0.as_os_str().len()));
+    Ok(mounts)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_executable_path_with_path(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    temp: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    let mounts = linux_temp_mounts(temp)?;
+    resolve_executable_in_mounts(name, workdir, &mounts, path_var)
+}
+
+#[cfg(target_os = "linux")]
+fn resolve_linux_shell_invocation_with_path(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    temp: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    let mounts = linux_temp_mounts(temp)?;
+    resolve_executable_in_mounts_with_invocation(name, workdir, &mounts, path_var)
+        .map(|(invocation, _)| invocation)
+}
+
+fn resolve_host_executable_with_invocation(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<(PathBuf, PathBuf)> {
+    let path = Path::new(name);
+    let candidate = if path.components().count() > 1 || path.is_absolute() {
+        let joined = workdir.join(path);
+        ensure!(executable_file(&joined), "executable not found");
+        joined
+    } else {
+        let mut found = None;
+        for entry in std::env::split_paths(path_var) {
+            let candidate = workdir.join(entry).join(name);
+            if executable_file(&candidate) {
+                found = Some(candidate);
+                break;
+            }
+        }
+        found.context("executable not found in PATH")?
+    };
+    let canonical = candidate.canonicalize()?;
+    Ok((candidate, canonical))
+}
+
+fn resolve_host_executable_path(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<PathBuf> {
+    resolve_host_executable_with_invocation(name, workdir, path_var).map(|(_, canonical)| canonical)
+}
+
+/// Escape a string as a single POSIX shell word using single quotes.
+fn posix_single_quote(s: &str) -> Result<String> {
+    ensure!(
+        !s.contains(['\0', '\r', '\n']),
+        "wrapper argument must not contain NUL or newline characters"
+    );
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}
+
+/// Generate a single-path executable POSIX wrapper script that invokes
+/// `world wrap` with a pre-validated shell (e.g. for `CLAUDE_CODE_SHELL_PREFIX`).
+pub fn write_wrapper(
+    state: &Path,
+    id: &str,
+    shell: &Path,
+    flag: &str,
+    timeout: &str,
+    output: &Path,
+    force: bool,
+) -> Result<WrapperSpec> {
+    let world_exe = std::env::current_exe()?
+        .canonicalize()
+        .context("resolve current world executable")?;
+    write_wrapper_with_exe(state, id, &world_exe, shell, flag, timeout, output, force)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_wrapper_with_exe(
+    state: &Path,
+    id: &str,
+    world_exe: &Path,
+    shell: &Path,
+    flag: &str,
+    timeout: &str,
+    output: &Path,
+    force: bool,
+) -> Result<WrapperSpec> {
+    supported()?;
+    ensure!(!flag.is_empty(), "--flag must not be empty");
+    ensure!(!timeout.is_empty(), "--timeout must not be empty");
+    ensure!(
+        !id.starts_with('-'),
+        "workspace ID starting with '-' is not supported in generated wrapper scripts"
+    );
+
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = output
+        .file_name()
+        .context("wrapper output path must include a file name")?;
+    let parent_canon = parent.canonicalize().with_context(|| {
+        format!(
+            "wrapper parent directory {} does not exist",
+            parent.display()
+        )
+    })?;
+    ensure!(
+        parent_canon.is_dir(),
+        "wrapper parent {} is not a directory",
+        parent_canon.display()
+    );
+    let dest = parent_canon.join(file_name);
+
+    match dest.symlink_metadata() {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                bail!(
+                    "refusing to overwrite symlink or directory at {}",
+                    dest.display()
+                );
+            }
+            if !force {
+                bail!(
+                    "wrapper already exists at {}; pass --force to overwrite",
+                    dest.display()
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("stat {}", dest.display())),
+    }
+
+    let world = get(state, id)?;
+    let (world, temp) = owned_temp_root(state, &world)?;
+    let dir = exec_workdir(&world)?;
+    #[cfg(target_os = "macos")]
+    let resolved_shell = resolve_shell_for_wrapper(shell, &dir, &temp)?;
+    #[cfg(target_os = "linux")]
+    let resolved_shell = {
+        let path_var = std::env::var_os("PATH");
+        resolve_linux_shell_invocation_with_path(
+            shell.as_os_str(),
+            &dir,
+            &temp,
+            path_var.as_deref(),
+        )?
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let resolved_shell = {
+        let _ = temp;
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        resolve_host_executable_with_invocation(shell.as_os_str(), &dir, &path_var)?.0
+    };
+
+    let state_abs = state
+        .canonicalize()
+        .context("canonicalize workspace state directory")?;
+    let world_exe_str = world_exe
+        .to_str()
+        .context("world executable path must be valid UTF-8")?;
+    let state_str = state_abs
+        .to_str()
+        .context("state directory path must be valid UTF-8")?;
+    let shell_str = resolved_shell
+        .to_str()
+        .context("shell path must be valid UTF-8")?;
+
+    let script = format!(
+        "#!/bin/sh\n\
+         # Generated by world workspace wrapper for native workspace {id}\n\
+         if [ \"$#\" -ne 1 ]; then\n\
+           printf 'world wrapper expects exactly 1 command argument, got %s\\n' \"$#\" >&2\n\
+           exit 125\n\
+         fi\n\
+         exec {world_q} wrap --state-dir={state_q} --shell={shell_q} --flag={flag_q} --timeout={timeout_q} {id_q} -- \"$1\"\n",
+        id = world.id,
+        world_q = posix_single_quote(world_exe_str)?,
+        state_q = posix_single_quote(state_str)?,
+        shell_q = posix_single_quote(shell_str)?,
+        flag_q = posix_single_quote(flag)?,
+        timeout_q = posix_single_quote(timeout)?,
+        id_q = posix_single_quote(&world.id)?,
+    );
+
+    let mut tmp = tempfile::NamedTempFile::new_in(&parent_canon)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    }
+    tmp.write_all(script.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    if force {
+        tmp.persist(&dest)
+            .map_err(|e| e.error)
+            .with_context(|| format!("write wrapper {}", dest.display()))?;
+    } else {
+        tmp.persist_noclobber(&dest)
+            .map_err(|e| e.error)
+            .with_context(|| format!("write wrapper {}", dest.display()))?;
+    }
+    File::open(&parent_canon)?.sync_all()?;
+
+    let wrapper_str = dest
+        .to_str()
+        .context("wrapper path must be valid UTF-8")?
+        .to_string();
+    let mut env = BTreeMap::new();
+    env.insert("CLAUDE_CODE_SHELL_PREFIX".into(), wrapper_str);
+
+    Ok(WrapperSpec {
+        wrapper: dest,
+        workspace: world.id,
+        shell: resolved_shell,
+        flag: flag.into(),
+        timeout: timeout.into(),
+        env,
     })
 }
 
@@ -2876,12 +3750,7 @@ async fn macos_exec(
     }
     let dir = exec_workdir(&world)?;
     let executable = resolve_executable(&command[0], &dir, &temp)?;
-    let library = std::env::current_exe()?
-        .parent()
-        .context("executable directory")?
-        .join("libworld_silo_bind.dylib")
-        .canonicalize()
-        .context("build/install libworld_silo_bind.dylib beside world")?;
+    let library = silo_library_path()?;
     let ack = tempfile::NamedTempFile::new()?;
     let mut cmd = Command::new(executable);
     // Validate/execute the canonical binary while preserving alias-sensitive argv[0].
@@ -2936,6 +3805,15 @@ async fn macos_exec(
 }
 
 #[cfg(target_os = "macos")]
+fn silo_library_path() -> Result<PathBuf> {
+    std::env::current_exe()?
+        .parent()
+        .context("executable directory")?
+        .join("libworld_silo_bind.dylib")
+        .canonicalize()
+        .context("build/install libworld_silo_bind.dylib beside world")
+}
+
 fn executable_file(path: &Path) -> bool {
     path.is_file()
         && std::ffi::CString::new(path.as_os_str().as_bytes())
@@ -2967,34 +3845,55 @@ fn resolve_executable(name: &std::ffi::OsStr, workdir: &Path, temp: &Path) -> Re
     )
 }
 
-/// `path_var` is taken as a parameter, rather than read from the
-/// environment, so tests can exercise PATH search without mutating global
-/// process state.
 #[cfg(target_os = "macos")]
-fn resolve_executable_with_path(
+fn resolve_executable_path_with_invocation(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    temp: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<(PathBuf, PathBuf)> {
+    let path = Path::new(name);
+    if path.components().count() > 1 || path.is_absolute() {
+        let invocation = workdir.join(path);
+        let canonical = map_candidate(temp, &invocation)?
+            .context("executable not found")?
+            .canonicalize()?;
+        return Ok((invocation, canonical));
+    }
+    for entry in std::env::split_paths(path_var) {
+        let candidate = workdir.join(entry).join(name);
+        let Some(mapped) = map_candidate(temp, &candidate)? else {
+            continue;
+        };
+        if executable_file(&mapped) {
+            return Ok((candidate, mapped.canonicalize()?));
+        }
+    }
+    bail!("executable not found in PATH")
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_executable_path_with_path(
     name: &std::ffi::OsStr,
     workdir: &Path,
     temp: &Path,
     path_var: &std::ffi::OsStr,
 ) -> Result<PathBuf> {
-    let path = Path::new(name);
-    let path = if path.components().count() > 1 || path.is_absolute() {
-        map_candidate(temp, &workdir.join(path))?.context("executable not found")?
-    } else {
-        let mut found = None;
-        for entry in std::env::split_paths(path_var) {
-            let candidate = workdir.join(entry).join(name);
-            let Some(mapped) = map_candidate(temp, &candidate)? else {
-                continue;
-            };
-            if executable_file(&mapped) {
-                found = Some(mapped);
-                break;
-            }
-        }
-        found.context("executable not found in PATH")?
-    }
-    .canonicalize()?;
+    resolve_executable_path_with_invocation(name, workdir, temp, path_var)
+        .map(|(_, canonical)| canonical)
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_shell_for_wrapper(shell: &Path, workdir: &Path, temp: &Path) -> Result<PathBuf> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let (invocation, canonical) =
+        resolve_executable_path_with_invocation(shell.as_os_str(), workdir, temp, &path_var)?;
+    validate_macos_executable(&canonical)?;
+    Ok(invocation)
+}
+
+#[cfg(target_os = "macos")]
+fn validate_macos_executable(path: &Path) -> Result<()> {
     if ["/bin", "/sbin", "/usr/bin", "/usr/sbin", "/System"]
         .iter()
         .any(|p| path.starts_with(p))
@@ -3008,7 +3907,7 @@ fn resolve_executable_with_path(
     if path.metadata()?.permissions().mode() & 0o6000 != 0 {
         bail!("privileged executable unsupported: setuid/setgid can suppress localhost isolation");
     }
-    let mut file = File::open(&path)?;
+    let mut file = File::open(path)?;
     let mut header = [0u8; 32];
     use std::io::Read;
     let n = file.read(&mut header)?;
@@ -3021,7 +3920,22 @@ fn resolve_executable_with_path(
     if ![0xfeedfacf, 0xfeedface, 0xbebafeca, 0xbfbafeca, 0xcafebabe].contains(&magic) {
         bail!("unsupported executable format");
     }
-    check_macho_dyld_injectable(&mut file, &path)?;
+    check_macho_dyld_injectable(&mut file, path)?;
+    Ok(())
+}
+
+/// `path_var` is taken as a parameter, rather than read from the
+/// environment, so tests can exercise PATH search without mutating global
+/// process state.
+#[cfg(target_os = "macos")]
+fn resolve_executable_with_path(
+    name: &std::ffi::OsStr,
+    workdir: &Path,
+    temp: &Path,
+    path_var: &std::ffi::OsStr,
+) -> Result<PathBuf> {
+    let path = resolve_executable_path_with_path(name, workdir, temp, path_var)?;
+    validate_macos_executable(&path)?;
     Ok(path)
 }
 
@@ -4118,6 +5032,656 @@ mod native_lifecycle_tests {
 
         let err = handle.join().unwrap().unwrap_err();
         assert!(err.to_string().contains("unknown workspace"), "{err}");
+    }
+
+    #[test]
+    fn posix_single_quote_escapes_quotes_and_rejects_newlines() {
+        assert_eq!(posix_single_quote("simple").unwrap(), "'simple'");
+        assert_eq!(
+            posix_single_quote("a 'b' $c `d`").unwrap(),
+            "'a '\\''b'\\'' $c `d`'"
+        );
+        assert!(posix_single_quote("bad\nline").is_err());
+        assert!(posix_single_quote("bad\rline").is_err());
+        assert!(posix_single_quote("bad\0nul").is_err());
+    }
+
+    #[test]
+    fn check_reports_stopped_workspace_and_executable_status_without_mutating() {
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+
+        let world = create_in(state.path(), "chk", work.path(), || Ok(home_path.clone())).unwrap();
+        let current_exe = std::env::current_exe().unwrap();
+
+        let report = check(state.path(), "chk", Some(current_exe.as_os_str())).unwrap();
+        assert_eq!(report.world.id, "chk");
+        assert_eq!(report.backend, "native");
+        assert!(!report.ready);
+        assert!(!report.checks.runtime_ready.ok);
+        assert!(report.checks.workdir.ok);
+        assert!(report.checks.temp_root.ok);
+        let exe_check = report.checks.executable.as_ref().unwrap();
+        assert!(exe_check.ok, "{:?}", exe_check.error);
+
+        // Removing the temp root externally must be detected as not ok without recreating it.
+        let root = world.temp_root.clone().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let missing = check(state.path(), "chk", None).unwrap();
+        assert!(!missing.checks.temp_root.ok);
+        assert!(
+            !root.exists(),
+            "read-only check must not recreate temp_root"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn check_reports_hardened_runtime_binary_with_actionable_hint() {
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+        create_in(state.path(), "hrchk", work.path(), || Ok(home_path.clone())).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("hr-app");
+        std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+        let status = std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--options", "runtime", "-s", "-"])
+            .arg(&copy)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+
+        let report = check(state.path(), "hrchk", Some(copy.as_os_str())).unwrap();
+        let exe = report.checks.executable.unwrap();
+        assert!(!exe.ok);
+        assert!(exe.resolved.is_some());
+        assert!(
+            exe.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Hardened Runtime"),
+            "{:?}",
+            exe.error
+        );
+        assert!(
+            exe.hint
+                .as_deref()
+                .unwrap_or("")
+                .contains("CLAUDE_CODE_SHELL_PREFIX"),
+            "{:?}",
+            exe.hint
+        );
+    }
+
+    #[test]
+    fn write_wrapper_validates_shell_writes_0755_and_protects_existing_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+        create_in(state.path(), "dev", work.path(), || Ok(home_path.clone())).unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_file = out_dir.path().join("world-dev-prefix");
+        let fake_world = work.path().join("world 'bin'");
+        std::fs::write(&fake_world, b"").unwrap();
+        let shell = std::env::current_exe().unwrap();
+
+        #[cfg(target_os = "macos")]
+        {
+            let sip_err = write_wrapper_with_exe(
+                state.path(),
+                "dev",
+                &fake_world,
+                Path::new("/bin/sh"),
+                "-c",
+                "5m",
+                &out_file,
+                false,
+            )
+            .unwrap_err();
+            assert!(sip_err.to_string().contains("SIP"), "{sip_err}");
+            assert!(!out_file.exists());
+        }
+
+        let spec = write_wrapper_with_exe(
+            state.path(),
+            "dev",
+            &fake_world,
+            &shell,
+            "-c",
+            "5m",
+            &out_file,
+            false,
+        )
+        .unwrap();
+        assert!(out_file.exists());
+        let mode = std::fs::symlink_metadata(&out_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o755);
+        assert_eq!(
+            spec.env.get("CLAUDE_CODE_SHELL_PREFIX").map(String::as_str),
+            Some(spec.wrapper.to_str().unwrap())
+        );
+        let content = std::fs::read_to_string(&out_file).unwrap();
+        assert!(content.starts_with("#!/bin/sh\n"));
+        assert!(
+            content.contains("'world '\\''bin'\\'''") || content.contains("world '\\''bin'\\''")
+        );
+        assert!(content.contains("--flag='-c'"));
+        assert!(content.contains("-- \"$1\""));
+
+        // Existing regular file refused without --force, overwritten with --force.
+        let err = write_wrapper_with_exe(
+            state.path(),
+            "dev",
+            &fake_world,
+            &shell,
+            "-c",
+            "5m",
+            &out_file,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--force"), "{err}");
+
+        write_wrapper_with_exe(
+            state.path(),
+            "dev",
+            &fake_world,
+            &shell,
+            "-c",
+            "10m",
+            &out_file,
+            true,
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(&out_file)
+                .unwrap()
+                .contains("--timeout='10m'")
+        );
+
+        // Existing symlink must be refused even with --force.
+        let target = out_dir.path().join("target.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let link = out_dir.path().join("link-wrapper");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let link_err = write_wrapper_with_exe(
+            state.path(),
+            "dev",
+            &fake_world,
+            &shell,
+            "-c",
+            "5m",
+            &link,
+            true,
+        )
+        .unwrap_err();
+        assert!(link_err.to_string().contains("symlink"), "{link_err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn resolve_executable_in_mounts_respects_private_temp_and_symlink_semantics() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let write_with_mode = |path: &Path, mode: u32| {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, b"#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        let root = workdir();
+        let base = root.path().canonicalize().unwrap();
+        let host_root = base.join("host_root");
+        let host_tmp = host_root.join("tmp");
+        let host_var_tmp = host_root.join("var/tmp");
+        let work = base.join("work");
+        let ws_temp = base.join("ws_temp");
+        let ws_tmp = ws_temp.join("tmp");
+        let ws_var_tmp = ws_temp.join("var/tmp");
+        for dir in [&host_tmp, &host_var_tmp, &work, &ws_tmp, &ws_var_tmp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let mut mounts = vec![
+            (host_var_tmp.clone(), ws_var_tmp.clone()),
+            (host_tmp.clone(), ws_tmp.clone()),
+        ];
+        mounts.sort_by_key(|a| std::cmp::Reverse(a.0.as_os_str().len()));
+
+        // Host-only /tmp/tool rejected (explicit + PATH).
+        write_with_mode(&host_tmp.join("host-only"), 0o755);
+        assert!(
+            resolve_executable_in_mounts(
+                host_tmp.join("host-only").as_os_str(),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("host-only"),
+                &work,
+                &mounts,
+                Some(host_tmp.as_os_str()),
+            )
+            .is_err()
+        );
+
+        // Workspace-private /tmp/tool accepted and resolved to workspace temp path (explicit + PATH).
+        let ws_tool = ws_tmp.join("ws-only");
+        write_with_mode(&ws_tool, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                host_tmp.join("ws-only").as_os_str(),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .unwrap(),
+            ws_tool
+        );
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("ws-only"),
+                &work,
+                &mounts,
+                Some(host_tmp.as_os_str()),
+            )
+            .unwrap(),
+            ws_tool
+        );
+
+        // Shadowed name resolves to workspace copy.
+        write_with_mode(&host_tmp.join("shared"), 0o755);
+        let ws_shared = ws_tmp.join("shared");
+        write_with_mode(&ws_shared, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                host_tmp.join("shared").as_os_str(),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .unwrap(),
+            ws_shared
+        );
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("shared"),
+                &work,
+                &mounts,
+                Some(host_tmp.as_os_str()),
+            )
+            .unwrap(),
+            ws_shared
+        );
+
+        // /var/tmp host-only rejected and workspace-private accepted (explicit + PATH).
+        write_with_mode(&host_var_tmp.join("vt-host"), 0o755);
+        assert!(
+            resolve_executable_in_mounts(
+                host_var_tmp.join("vt-host").as_os_str(),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("vt-host"),
+                &work,
+                &mounts,
+                Some(host_var_tmp.as_os_str()),
+            )
+            .is_err()
+        );
+        let ws_vt_tool = ws_var_tmp.join("vt-ws");
+        write_with_mode(&ws_vt_tool, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                host_var_tmp.join("vt-ws").as_os_str(),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .unwrap(),
+            ws_vt_tool
+        );
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("vt-ws"),
+                &work,
+                &mounts,
+                Some(host_var_tmp.as_os_str()),
+            )
+            .unwrap(),
+            ws_vt_tool
+        );
+
+        // InsideTmp mount point (/var/tmp symlink -> <host_tmp>/vt mounted to ws_temp/var/tmp).
+        let in_base = base.join("inside_tmp_case");
+        let in_host_tmp = in_base.join("host_root/tmp");
+        let in_host_vt = in_host_tmp.join("vt");
+        let in_host_var = in_base.join("host_root/var");
+        let in_host_var_tmp = in_host_var.join("tmp");
+        let in_ws_temp = in_base.join("ws_temp");
+        let in_ws_tmp = in_ws_temp.join("tmp");
+        let in_ws_var_tmp = in_ws_temp.join("var/tmp");
+        for dir in [&in_host_vt, &in_host_var, &in_ws_tmp, &in_ws_var_tmp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        symlink(&in_host_vt, &in_host_var_tmp).unwrap();
+        let mut in_mounts = vec![
+            (in_host_vt.clone(), in_ws_var_tmp.clone()),
+            (in_host_tmp.clone(), in_ws_tmp.clone()),
+        ];
+        in_mounts.sort_by_key(|a| std::cmp::Reverse(a.0.as_os_str().len()));
+
+        write_with_mode(&in_host_vt.join("vt-host-only"), 0o755);
+        assert!(
+            resolve_executable_in_mounts(
+                in_host_var_tmp.join("vt-host-only").as_os_str(),
+                &work,
+                &in_mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+        let in_ws_vt_tool = in_ws_var_tmp.join("vt-ws-tool");
+        write_with_mode(&in_ws_vt_tool, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                in_host_var_tmp.join("vt-ws-tool").as_os_str(),
+                &work,
+                &in_mounts,
+                Some(OsStr::new("")),
+            )
+            .unwrap(),
+            in_ws_vt_tool
+        );
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("vt-ws-tool"),
+                &work,
+                &in_mounts,
+                Some(in_host_var_tmp.as_os_str()),
+            )
+            .unwrap(),
+            in_ws_vt_tool
+        );
+
+        // Symlink inside workdir pointing into <host_tmp> resolves inside ws_temp/tmp.
+        symlink(host_tmp.join("ws-only"), work.join("link-to-ws")).unwrap();
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("./link-to-ws"),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .unwrap(),
+            ws_tool
+        );
+        write_with_mode(&ws_tmp.join("sub/nested"), 0o755);
+        symlink(host_tmp.join("sub"), work.join("link-dir")).unwrap();
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("link-dir/nested"),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .unwrap(),
+            ws_tmp.join("sub/nested")
+        );
+        symlink(host_tmp.join("host-only"), work.join("link-to-host")).unwrap();
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("./link-to-host"),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+
+        // Symlink inside ws_temp/tmp escaping via `..` lands in virtual parent of <host_tmp>
+        // (host_root), not ws_temp.
+        write_with_mode(&ws_temp.join("secret-in-ws-temp"), 0o755);
+        symlink("../secret-in-ws-temp", ws_tmp.join("escape-secret")).unwrap();
+        assert!(
+            resolve_executable_in_mounts(
+                host_tmp.join("escape-secret").as_os_str(),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+        let host_parent_tool = host_root.join("parent-tool");
+        write_with_mode(&host_parent_tool, 0o755);
+        symlink("../parent-tool", ws_tmp.join("escape-parent")).unwrap();
+        assert_eq!(
+            resolve_executable_in_mounts(
+                host_tmp.join("escape-parent").as_os_str(),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .unwrap(),
+            host_parent_tool
+        );
+
+        // Symlink loop returns an error (ELOOP).
+        symlink("loop-b", ws_tmp.join("loop-a")).unwrap();
+        symlink("loop-a", ws_tmp.join("loop-b")).unwrap();
+        let loop_err = resolve_executable_in_mounts(
+            host_tmp.join("loop-a").as_os_str(),
+            &work,
+            &mounts,
+            Some(OsStr::new("")),
+        )
+        .unwrap_err();
+        assert!(
+            loop_err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.raw_os_error() == Some(libc::ELOOP))
+            }),
+            "expected ELOOP, got {loop_err:#}"
+        );
+
+        // Non-executable file rejected (explicit + PATH), along with trailing slash and directory.
+        write_with_mode(&ws_tmp.join("non-exec"), 0o644);
+        assert!(
+            resolve_executable_in_mounts(
+                host_tmp.join("non-exec").as_os_str(),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("non-exec"),
+                &work,
+                &mounts,
+                Some(host_tmp.as_os_str()),
+            )
+            .is_err()
+        );
+        std::fs::create_dir_all(ws_tmp.join("a-dir")).unwrap();
+        assert!(
+            resolve_executable_in_mounts(
+                host_tmp.join("a-dir").as_os_str(),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new(&format!("{}/", host_tmp.join("ws-only").display())),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+
+        // Empty PATH (`Some("")`) searches cwd (`work`), not host_tmp or default `/bin:/usr/bin`.
+        let local_tool = work.join("local-tool");
+        write_with_mode(&local_tool, 0o755);
+        assert_eq!(
+            resolve_executable_in_mounts(
+                OsStr::new("local-tool"),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .unwrap(),
+            local_tool
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("ws-only"),
+                &work,
+                &mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+
+        // Unset PATH (`None`) falls back to `/bin:/usr/bin`.
+        let fake_bin = base.join("fake_bin");
+        let default_path_tool = fake_bin.join("default-path-tool");
+        write_with_mode(&default_path_tool, 0o755);
+        let default_mounts = vec![(PathBuf::from("/bin"), fake_bin.clone())];
+        let expected_default = (PathBuf::from("/bin/default-path-tool"), default_path_tool);
+        assert_eq!(
+            resolve_executable_in_mounts_with_invocation(
+                OsStr::new("default-path-tool"),
+                &work,
+                &default_mounts,
+                None,
+            )
+            .unwrap(),
+            expected_default
+        );
+        assert!(
+            resolve_executable_in_mounts(
+                OsStr::new("default-path-tool"),
+                &work,
+                &default_mounts,
+                Some(OsStr::new("")),
+            )
+            .is_err()
+        );
+
+        // Empty executable name is rejected.
+        let empty = OsStr::new("");
+        assert!(resolve_executable_in_mounts(empty, &work, &mounts, None).is_err());
+        assert!(resolve_executable_in_mounts(empty, &work, &mounts, Some(empty)).is_err());
+    }
+
+    #[test]
+    fn write_wrapper_preserves_shell_symlink_invocation_name() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let state = tempfile::tempdir().unwrap();
+        let (work, home) = (workdir(), workdir());
+        let home_path = home.path().canonicalize().unwrap();
+        create_in(state.path(), "dev", work.path(), || Ok(home_path.clone())).unwrap();
+
+        let sh_dir = workdir();
+        let sh_dir_path = sh_dir.path().canonicalize().unwrap();
+        let current_exe = std::env::current_exe().unwrap();
+        let current_exe_canon = current_exe.canonicalize().unwrap();
+        let sh_link = sh_dir_path.join("sh");
+        symlink(&current_exe, &sh_link).unwrap();
+
+        let out_dir = tempfile::tempdir().unwrap();
+        let out_file = out_dir.path().join("world-dev-prefix");
+        let fake_world = work.path().join("world");
+        std::fs::write(&fake_world, b"").unwrap();
+
+        let spec = write_wrapper_with_exe(
+            state.path(),
+            "dev",
+            &fake_world,
+            &sh_link,
+            "-c",
+            "5m",
+            &out_file,
+            false,
+        )
+        .unwrap();
+        assert_eq!(spec.shell, sh_link);
+        let content = std::fs::read_to_string(&out_file).unwrap();
+        let expected_arg = format!(
+            "--shell={}",
+            posix_single_quote(sh_link.to_str().unwrap()).unwrap()
+        );
+        assert!(content.contains(&expected_arg), "{content}");
+        if sh_link != current_exe_canon {
+            assert!(
+                !content.contains(current_exe_canon.to_str().unwrap()),
+                "{content}"
+            );
+        }
+
+        // Also verify resolve_executable_in_mounts_with_invocation preserves symlink invocation
+        // name while returning the canonical target path for both explicit and PATH lookups.
+        let mount_base = workdir();
+        let base = mount_base.path().canonicalize().unwrap();
+        let host_tmp = base.join("host/tmp");
+        let ws_tmp = base.join("ws/tmp");
+        std::fs::create_dir_all(&host_tmp).unwrap();
+        std::fs::create_dir_all(&ws_tmp).unwrap();
+        let busybox = ws_tmp.join("busybox");
+        std::fs::write(&busybox, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&busybox, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&busybox, ws_tmp.join("sh")).unwrap();
+        let mounts = vec![(host_tmp.clone(), ws_tmp.clone())];
+
+        let (explicit_inv, explicit_res) = resolve_executable_in_mounts_with_invocation(
+            host_tmp.join("sh").as_os_str(),
+            work.path(),
+            &mounts,
+            Some(OsStr::new("")),
+        )
+        .unwrap();
+        assert_eq!(explicit_inv, host_tmp.join("sh"));
+        assert_eq!(explicit_res, busybox);
+
+        let (path_inv, path_res) = resolve_executable_in_mounts_with_invocation(
+            OsStr::new("sh"),
+            work.path(),
+            &mounts,
+            Some(host_tmp.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(path_inv, host_tmp.join("sh"));
+        assert_eq!(path_res, busybox);
     }
 }
 

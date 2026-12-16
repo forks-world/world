@@ -58,13 +58,13 @@ mkdir -p ~/world-a ~/world-b
 | 同端口 localhost 隔离 | 兼容层：动态库重写受支持非 SIP / 非受限原生进程（Hardened Runtime 需 `allow-dyld-environment-variables`）；不支持静态链接或绕过 libc | 强边界：每 World 独立 Linux VM 内核网络栈（Apple Silicon + `container` 1.6.1/1.7.1） | 内核边界：每 World 独立内核 network namespace（无特权，无需注入） |
 | 私有 `/tmp`、`/var/tmp` | 动态库路径重定向至 `~/.world/tmp/<ip>`；原始 syscall 除外 | 独立 guest 文件系统 | 独立 mount namespace 绑定私有临时目录 |
 | 生命周期（`create`/`list`/`show`/`setup`/`teardown`/`delete`） | 已实现：`setup`/`teardown` 需 `sudo` 增删 `lo0` alias；`list`/`show` 探测 alias 就绪状态；`delete` 清理私有 `/tmp` 并退休 IP，不删除 `workdir` | 已实现：持久化阶段与 boot generation、对账、安全删除；支持多离线 VM 内存预算准入（`--vm-memory-budget`） | 已实现：无特权 holder 进程；`list`/`show` 探测 holder 存活；`delete` 清理私有 `/tmp` 并退休 IP，不删除 `workdir` |
-| 启动前注入兼容性诊断 | 已实现：拒绝 SIP、setuid/setgid、脚本、`CS_RESTRICT`、`__RESTRICT,__restrict` 及缺少 `allow-dyld-environment-variables` 的 Hardened Runtime 程序，并保留运行时 ACK 复核 | 不适用（无需动态库注入） | 不适用（无需动态库注入） |
+| 启动前注入兼容性诊断 | 已实现：`world workspace check <id> [-- <cmd>]` 无副作用输出结构化预检；执行前拒绝 SIP、setuid/setgid、脚本、`CS_RESTRICT`、`__RESTRICT,__restrict` 及缺少 `allow-dyld-environment-variables` 的 Hardened Runtime 程序，并保留运行时 ACK 复核 | 不适用（无需动态库注入） | 不适用（无需动态库注入） |
 | 宿主访问 Workspace 服务端口 | 宿主可直接访问分配的 `lo0` alias IP（需配置 alias） | 已实现：`world service publish` 显式发布 guest loopback TCP 到宿主 `127.0.0.1`（当前每 World 单发布） | 已实现：宿主直接访问分配的 Workspace 地址（如 `127.77.0.1:<port>`）自动转发 |
 | 常驻服务管理（`world service`） | 未实现（前台运行） | 已实现：独立 cgroup、状态、有界日志、幂等操作 ID | 未实现（前台运行） |
 | 文件导入/导出与 forkfs 分支 | 直接绑定宿主 `--workdir`；无 forkfs 集成 | 已实现：`import`/`export`，以及绑定 `forkfsd` 的 guest FUSE 挂载、`checkpoint`/`fork`/`diff`/`merge`/`discard` | 直接绑定宿主 `--workdir`；无 forkfs 集成 |
 | 出站白名单（`world network exec`） | 已实现：Seatbelt 禁止直接 socket + 独立认证 HTTP/CONNECT 代理（与 `world exec` 独立） | —（VM 使用 `--network offline` + `world exec --egress-policy`） | 已实现：一次性 network namespace + Landlock + seccomp + 独立认证代理 |
 | Workspace 执行级受限出口 | 未实现（`world exec` 不自动继承出站白名单） | 已实现：离线 VM（`container` 1.7.1）支持 `world exec --egress-policy`，含 macOS 默认路由校验与变更撤销 | 未实现（Workspace 通过 `pasta` 出网，拒绝宿主 loopback；策略限制待 #14） |
-| Coding Agent 集成边界 | 未注入 Hardened Runtime Agent（如 Claude）需经 `CLAUDE_CODE_SHELL_PREFIX` wrapper 切换到非 SIP 工具链；OpenCode 可直接注入 | 完整 Linux Agent + 工具链 + 服务运行于 guest `/workspace`（已验 Flaskr + OpenCode 开发预览） | 无需注入，需单独验证 Agent 内层 sandbox 嵌套 |
+| Coding Agent 集成边界 | 未注入 Hardened Runtime Agent（如 Claude）可通过 `world workspace wrapper <id> --shell <non-sip-shell> --output <path>` 生成单路径 `CLAUDE_CODE_SHELL_PREFIX` 包装器（调用 `world wrap`）切换到非 SIP 工具链；OpenCode 可直接注入 | 完整 Linux Agent + 工具链 + 服务运行于 guest `/workspace`（已验 Flaskr + OpenCode 开发预览） | 无需注入，支持 `world wrap` / `world workspace wrapper`；需单独验证 Agent 内层 sandbox 嵌套 |
 
 ### macOS 上运行 Linux World（实验性）
 
